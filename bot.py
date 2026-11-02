@@ -34,7 +34,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.types import (
@@ -53,8 +53,8 @@ logging.basicConfig(level=logging.INFO)
 
 
 # ---------- память (на бесплатном Render всего 512 МБ) ----------
-def mem_report():
-    """Строка с расходом памяти: весь контейнер и сам бот (для логов и /diag)."""
+def mem_numbers():
+    """(память всего контейнера в МБ, память самого бота в МБ); None, если узнать не удалось."""
     total = own = None
     for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
         try:
@@ -71,6 +71,12 @@ def mem_report():
                     break
     except Exception:
         pass
+    return total, own
+
+
+def mem_report():
+    """Строка с расходом памяти: весь контейнер и сам бот (для логов и /diag)."""
+    total, own = mem_numbers()
     parts = []
     if total is not None:
         parts.append(f"всего {total:.0f} МБ из 512")
@@ -1674,7 +1680,7 @@ def remember_file(key, msg):
 async def send_audio_retry(chat_id, file_path, title, artists, cover, caption):
     """Отправляет трек, при сетевых сбоях повторяет попытку до 3 раз."""
     last_error = None
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             msg = await bot.send_audio(
                 chat_id,
@@ -1693,11 +1699,202 @@ async def send_audio_retry(chat_id, file_path, title, artists, cover, caption):
         except TelegramRetryAfter as e:
             last_error = e
             await asyncio.sleep(e.retry_after + 1)
-        except TelegramNetworkError as e:
+        except (TelegramNetworkError, TelegramServerError) as e:
             last_error = e
-            logging.warning(f"Сбой отправки (попытка {attempt + 1}/3): {e}")
-            await asyncio.sleep(5)
+            logging.warning(f"Сбой отправки (попытка {attempt + 1}/4): {e}")
+            await asyncio.sleep(5 * (attempt + 1))
     raise last_error
+
+
+async def tg_call(fn, *args, **kwargs):
+    """Вызов Telegram с повтором при временных сбоях (Bad Gateway, Gateway Timeout, обрыв сети)."""
+    last_error = None
+    for attempt in range(4):
+        try:
+            return await fn(*args, **kwargs)
+        except TelegramRetryAfter as e:
+            last_error = e
+            await asyncio.sleep(e.retry_after + 1)
+        except (TelegramNetworkError, TelegramServerError) as e:
+            last_error = e
+            logging.warning(f"Сбой Telegram (попытка {attempt + 1}/4): {e}")
+            await asyncio.sleep(5 * (attempt + 1))
+    raise last_error
+
+
+# ---------- сохранение прогресса: перенос продолжится после перезапуска бота ----------
+# Бесплатный сервер Render иногда перезапускает бота (нехватка памяти, обновление). Раньше при этом
+# перенос обрывался, а кнопки переставали работать. Теперь бот помнит, где остановился:
+#  1) в файле state.json (переживает перезапуск самим ботом);
+#  2) в закреплённом служебном сообщении в чате STATE_CHAT_ID (переживает и перезапуск сервера Render).
+STATE_FILE = "state.json"
+STATE_CHAT_ID = os.environ.get("STATE_CHAT_ID", "").strip()
+job_state = {}            # user_id -> описание активного переноса
+state_msg_id = None
+state_last_flush = 0.0
+WARP_DONE = asyncio.Event()
+RESTART_OWN_MB = 340      # если сам бот занимает больше, между треками он перезапускается
+RESTART_TOTAL_MB = 485    # или если занят почти весь контейнер
+MIN_RESTART_GAP = 600     # но не чаще раза в 10 минут
+
+
+def _state_chat():
+    try:
+        return int(STATE_CHAT_ID)
+    except Exception:
+        return None
+
+
+def _parse_state(raw):
+    try:
+        data = json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+async def persist_state(force=False):
+    global state_msg_id, state_last_flush
+    data = json.dumps({str(k): v for k, v in job_state.items()}, ensure_ascii=False, separators=(",", ":"))
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            f.write(data)
+    except Exception as e:
+        logging.info(f"Не удалось записать {STATE_FILE}: {e}")
+    chat = _state_chat()
+    if chat is None:
+        return
+    now = time.time()
+    if not force and now - state_last_flush < 20:
+        return
+    state_last_flush = now
+    text = (
+        "💾 Служебное сообщение бота, не удаляйте. Оно нужно, чтобы перенос продолжился "
+        "после перезапуска.\nBOTSTATE:" + data
+    )[:4000]
+    try:
+        if state_msg_id:
+            await bot.edit_message_text(text=text, chat_id=chat, message_id=state_msg_id, parse_mode=None)
+        else:
+            m = await bot.send_message(chat, text, parse_mode=None)
+            state_msg_id = m.message_id
+            try:
+                await bot.pin_chat_message(chat, m.message_id, disable_notification=True)
+            except Exception as e:
+                logging.warning(f"Не удалось закрепить служебное сообщение: {e}")
+    except Exception as e:
+        msg = str(e)
+        if "not modified" in msg:
+            return
+        logging.warning(f"Не удалось сохранить прогресс в Telegram: {msg[:150]}")
+        if "not found" in msg.lower() or "MESSAGE_ID_INVALID" in msg:
+            state_msg_id = None  # сообщение удалили: в следующий раз создадим новое
+
+
+async def load_state():
+    """Сохранённые переносы: сначала из файла, а если его нет (новый сервер), из закреплённого сообщения."""
+    global state_msg_id
+    raw = None
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            raw = f.read()
+    except Exception:
+        pass
+    jobs = _parse_state(raw) if raw is not None else None
+    chat = _state_chat()
+    if chat is not None:
+        try:
+            info = await bot.get_chat(chat)
+            pm = getattr(info, "pinned_message", None)
+            text = getattr(pm, "text", None) or ""
+            if pm is not None and "BOTSTATE:" in text:
+                state_msg_id = pm.message_id
+                if jobs is None:
+                    jobs = _parse_state(text.split("BOTSTATE:", 1)[1])
+        except Exception as e:
+            logging.warning(f"Не удалось прочитать служебное сообщение: {str(e)[:150]}")
+    return jobs or {}
+
+
+async def resume_job(user_id, job):
+    chat_id = job.get("chat_id")
+    link = job.get("link") or {}
+    nxt = int(job.get("next") or 1)
+    end = int(job.get("end") or 0)
+    picks = job.get("picks")
+    kind = job.get("kind")
+    if not chat_id:
+        return
+    if (picks is not None and not picks) or (picks is None and nxt > end):
+        return  # переносить уже нечего
+    if not (link.get("uuid") or (link.get("login") and link.get("kind"))):
+        return
+    try:
+        title, tracks, declared = await asyncio.to_thread(
+            with_retry, yandex_get_playlist, YANDEX_TOKEN,
+            link.get("login"), link.get("kind"), link.get("uuid"), tries=3,
+        )
+    except Exception as e:
+        logging.warning(f"Не удалось заново открыть плейлист для продолжения: {e}")
+        await tg_call(
+            bot.send_message, chat_id,
+            "❌ Бот перезапускался, но не смог заново открыть плейлист. Отправьте ссылку ещё раз "
+            f"и выберите «Свой диапазон», начав с №{(picks[0] if picks else nxt)}.",
+        )
+        return
+    sessions[user_id] = {
+        "title": title, "tracks": tracks, "total": len(tracks), "declared": declared,
+        "awaiting_range": False, "mode": job.get("mode", "exact"), "link": link,
+    }
+    first = picks[0] if picks else nxt
+    await tg_call(
+        bot.send_message, chat_id,
+        f"♻️ Бот перезапускался (бесплатный сервер иногда так делает). Продолжаю перенос с №{first}. "
+        "Итоговый отчёт будет только по оставшейся части.",
+    )
+    if picks:
+        await start_job(chat_id, user_id, 1, 1, picks=list(picks), kind=kind)
+    else:
+        await start_job(chat_id, user_id, nxt, end, kind=kind)
+
+
+async def resume_all():
+    jobs = await load_state()
+    if not jobs:
+        return
+    logging.info(f"Найдено прерванных переносов: {len(jobs)}")
+    try:
+        await asyncio.wait_for(WARP_DONE.wait(), timeout=120)  # ждём, пока подготовится WARP для YouTube
+    except asyncio.TimeoutError:
+        pass
+    for uid_s, job in jobs.items():
+        try:
+            await resume_job(int(uid_s), job)
+        except Exception:
+            logging.exception("Не удалось возобновить перенос")
+
+
+async def maybe_restart_for_memory():
+    """Если памяти почти не осталось, бот сам перезапускается между треками и продолжает перенос."""
+    total, own = mem_numbers()
+    over = (own is not None and own > RESTART_OWN_MB) or (total is not None and total > RESTART_TOTAL_MB)
+    if not over:
+        return
+    try:
+        last = float(os.environ.get("BOT_RESTARTED_AT", "0") or 0)
+    except ValueError:
+        last = 0.0
+    if time.time() - last < MIN_RESTART_GAP:
+        return
+    logging.warning(f"Памяти мало ({mem_report()}): перезапускаю бота между треками, перенос продолжится сам")
+    await persist_state(force=True)
+    os.environ["BOT_RESTARTED_AT"] = str(time.time())
+    try:
+        if _warp_proc is not None:
+            _warp_proc.terminate()
+    except Exception:
+        pass
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 async def run_job(chat_id, user_id, start, end, picks=None, kind=None):
@@ -1715,6 +1912,21 @@ async def run_job(chat_id, user_id, start, end, picks=None, kind=None):
     count = len(selected)
     total_all = session["total"]
     title_escaped = html.escape(session["title"])
+
+    # запоминаем перенос, чтобы он продолжился после перезапуска бота
+    job = {
+        "chat_id": chat_id, "link": session.get("link"), "start": start, "end": end,
+        "next": numbers[0] if numbers else start, "picks": list(numbers) if picks else None,
+        "kind": kind, "mode": session.get("mode", "exact"),
+    }
+    job_state[user_id] = job
+    await persist_state(force=True)
+
+    async def mark_progress(offset, number):
+        job["next"] = number + 1
+        if picks:
+            job["picks"] = numbers[offset + 1:]
+        await persist_state()
 
     # --- очередь ---
     if WORK_LOCK.locked():
@@ -1779,6 +1991,7 @@ async def run_job(chat_id, user_id, start, end, picks=None, kind=None):
                         ok += 1
                         last_done = number
                         processed += 1
+                        await mark_progress(offset, number)
                         await asyncio.sleep(1)
                         continue
 
@@ -1840,6 +2053,9 @@ async def run_job(chat_id, user_id, start, end, picks=None, kind=None):
                 processed += 1
                 trim_memory()
                 logging.info(f"Память после трека №{number}: {mem_report()}")
+                await mark_progress(offset, number)
+                if offset + 1 < count and not stop_event.is_set():
+                    await maybe_restart_for_memory()
 
                 # пауза, чтобы Telegram не ограничил бота за частые отправки
                 pause = 3 + (10 if (offset + 1) % 5 == 0 else 0)
@@ -1852,6 +2068,10 @@ async def run_job(chat_id, user_id, start, end, picks=None, kind=None):
     finally:
         if user_id in queue_ids:
             queue_ids.remove(user_id)
+
+    # перенос закончен (или остановлен вручную): продолжать после перезапуска больше нечего
+    job_state.pop(user_id, None)
+    await persist_state(force=True)
 
     # --- итог ---
     if stopped:
@@ -1913,12 +2133,16 @@ async def run_job(chat_id, user_id, start, end, picks=None, kind=None):
         lines.append("\n🎉 Плейлист закончился!")
     rows.append([btn("🏠 Меню", "back:menu")])
 
-    await bot.send_message(chat_id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await tg_call(
+        bot.send_message, chat_id, "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
 
     if send_file:
         data = "\n".join(problem_lines).encode("utf-8")
-        await bot.send_document(
-            chat_id, BufferedInputFile(data, filename="report.txt"), caption="Список проблемных треков"
+        await tg_call(
+            bot.send_document,
+            chat_id, BufferedInputFile(data, filename="report.txt"), caption="Список проблемных треков",
         )
 
 
@@ -2181,6 +2405,11 @@ async def cmd_stop(message: Message):
         await message.answer("Сейчас нет активного переноса.")
 
 
+@dp.message(Command("id"))
+async def cmd_id(message: Message):
+    await message.answer(f"Ваш Telegram ID: <code>{message.from_user.id}</code>")
+
+
 @dp.message(Command("find"))
 async def cmd_find(message: Message):
     parts = (message.text or "").split(maxsplit=1)
@@ -2386,6 +2615,7 @@ async def handle_link(message: Message, login=None, kind=None, uuid=None):
         "declared": declared,
         "awaiting_range": False,
         "mode": "exact",
+        "link": {"login": login, "kind": kind, "uuid": uuid},
     }
     session = sessions[user_id]
     await wait.edit_text(card_text(session), reply_markup=card_kb(session))
@@ -2465,9 +2695,17 @@ async def main():
     asyncio.create_task(start_web_server())
     await asyncio.to_thread(ensure_js_runtime)
     # WARP запускается в фоне, чтобы бот отвечал сразу
-    asyncio.create_task(asyncio.to_thread(ensure_warp))
+    async def warp_task():
+        try:
+            await asyncio.to_thread(ensure_warp)
+        finally:
+            WARP_DONE.set()
+
+    asyncio.create_task(warp_task())
     await bot.delete_webhook(drop_pending_updates=True)
     await setup_bot_profile()
+    # продолжаем переносы, прерванные перезапуском бота
+    asyncio.create_task(resume_all())
     logging.info("Polling started")
     await dp.start_polling(bot)
 
