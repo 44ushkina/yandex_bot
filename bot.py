@@ -955,7 +955,7 @@ def raw_search(text):
 
 def yandex_track_info(track_id):
     """Возвращает (название, артисты, путь к обложке или None, длительность в секундах или None)."""
-    found = YCLIENT.tracks([track_id]) if YCLIENT else []
+    found = get_yclient().tracks([track_id])
     if not found:
         raise RuntimeError("Яндекс не вернул данные трека")
     track = found[0]
