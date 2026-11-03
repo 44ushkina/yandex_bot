@@ -243,7 +243,7 @@ def ensure_js_runtime():
     """Скачивает (если нужно) Deno и подключает его к yt-dlp. Ошибки не должны ронять бота."""
     global JS_OPTS
     # ограничиваем память, которую может занять JavaScript-движок (иначе Render перезапускает бота)
-    os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=128")
+    os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=96")
     try:
         bin_dir = os.path.abspath("bin")
         deno_path = shutil.which("deno") or os.path.join(bin_dir, "deno")
@@ -555,8 +555,9 @@ async def start_web_server():
 YCLIENT = None  # общий клиент Яндекса, нужен позже для загрузки данных отдельных треков
 
 
-def yandex_get_playlist(token, login=None, kind=None, uuid=None):
+def _yandex_get_playlist_inprocess(token, login=None, kind=None, uuid=None):
     """
+    Запасной вариант: чтение плейлиста в самом процессе бота (обычно плейлист читает отдельный процесс).
     Возвращает (название плейлиста, список треков).
     Два формата ссылок:
       старый: music.yandex.ru/users/ЛОГИН/playlists/НОМЕР  -> login + kind
@@ -636,6 +637,124 @@ def yandex_get_playlist(token, login=None, kind=None, uuid=None):
     if playlist_kind == 3 and LIKES_OLDEST_FIRST:
         tracks.reverse()
     return title, tracks, declared
+
+
+# Плейлист на 2000+ треков занимает много памяти, пока читается. Чтобы эта память не оставалась в боте
+# насовсем (на бесплатном Render всего 512 МБ), чтение выполняет отдельный короткий процесс.
+# Он возвращает только список коротких идентификаторов треков и сразу завершается.
+YM_WORKER = r"""
+import sys, json, gc
+from yandex_music import Client
+
+def log(*a):
+    print(*a, file=sys.stderr)
+
+args = json.loads(sys.argv[1])
+token = args.get("token") or ""
+login, kind, uuid = args.get("login"), args.get("kind"), args.get("uuid")
+client = Client(token).init() if token else Client().init()
+
+playlist = None
+if uuid:
+    for cand in dict.fromkeys([uuid, uuid.split(".", 1)[-1]]):
+        try:
+            playlist = client.playlist(cand)
+        except Exception as e:
+            log("Плейлист", cand, "не открылся:", e)
+            playlist = None
+        if playlist:
+            break
+    if not playlist:
+        raise SystemExit("Плейлист по этой ссылке не найден")
+else:
+    playlist = client.users_playlists(int(kind), login)
+    if isinstance(playlist, list):
+        playlist = playlist[0]
+
+title = getattr(playlist, "title", None) or "Плейлист"
+declared = getattr(playlist, "track_count", None)
+playlist_kind = getattr(playlist, "kind", None)
+
+def ids_of(items):
+    out = []
+    for item in items:
+        inner = getattr(item, "track", None) or item
+        base = getattr(item, "id", None) or getattr(inner, "id", None)
+        if base is None:
+            continue
+        alb = getattr(item, "album_id", None)
+        if not alb:
+            albums = getattr(inner, "albums", None)
+            if albums:
+                alb = getattr(albums[0], "id", None)
+        if alb:
+            out.append(str(base) + ":" + str(alb))
+        else:
+            out.append(str(getattr(item, "track_id", None) or base))
+    return out
+
+# Яндекс по-разному отдаёт список в разных запросах (часть треков может теряться):
+# берём самый полный вариант, остальные запрашиваем только если первого не хватило
+best = ids_of(list(playlist.tracks or []))
+sizes = {"playlist.tracks": len(best)}
+if not declared or len(best) < declared:
+    try:
+        ids2 = ids_of(list(playlist.fetch_tracks() or []))
+        sizes["fetch_tracks"] = len(ids2)
+        if len(ids2) > len(best):
+            best = ids2
+        del ids2
+        gc.collect()
+    except Exception as e:
+        log("fetch_tracks недоступен:", e)
+    try:
+        owner_uid = getattr(getattr(playlist, "owner", None), "uid", None)
+        if owner_uid and playlist_kind is not None:
+            other = client.users_playlists(playlist_kind, owner_uid)
+            if isinstance(other, list):
+                other = other[0] if other else None
+            if other is not None:
+                ids3 = ids_of(list(other.tracks or []))
+                sizes["users_playlists"] = len(ids3)
+                if len(ids3) > len(best):
+                    best = ids3
+                del ids3
+    except Exception as e:
+        log("users_playlists недоступен:", e)
+log("Плейлист '%s': заявлено Яндексом=%s, получено=%s" % (title, declared, sizes))
+print(json.dumps({"title": title, "declared": declared, "tracks": best, "kind": playlist_kind}, ensure_ascii=False))
+"""
+
+
+def yandex_get_playlist(token, login=None, kind=None, uuid=None):
+    """
+    Возвращает (название плейлиста, список идентификаторов треков, сколько треков заявил Яндекс).
+    Чтение идёт в отдельном процессе, чтобы после него в памяти бота ничего лишнего не оставалось.
+    """
+    args = {"token": token or "", "login": login, "kind": kind, "uuid": uuid}
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", YM_WORKER, json.dumps(args, ensure_ascii=False)],
+            capture_output=True, text=True, timeout=300,
+        )
+        for line in (proc.stderr or "").strip().splitlines()[-6:]:
+            logging.info(f"плейлист: {line[:200]}")
+        failure = None
+        if proc.returncode != 0:
+            tail = (proc.stderr or "").strip().splitlines()
+            failure = tail[-1] if tail else "не удалось прочитать плейлист"
+        else:
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception as e:
+        logging.warning(f"Отдельный процесс чтения плейлиста не сработал ({e}), читаю в самом боте")
+        return _yandex_get_playlist_inprocess(token, login, kind, uuid)
+    if failure:
+        raise ValueError(failure)
+    tracks = list(data.get("tracks") or [])
+    if data.get("kind") == 3 and LIKES_OLDEST_FIRST:
+        tracks.reverse()  # «Мне нравится»: Яндекс отдаёт от новых к старым
+    logging.info(f"Плейлист открыт: {len(tracks)} треков. Память: {mem_report()}")
+    return data.get("title") or "Плейлист", tracks, data.get("declared")
 
 
 def get_yclient():
@@ -1061,14 +1180,22 @@ def download_url(url):
 
     # YouTube: если стандартный способ не сработал (часто 403), пробуем другие «клиенты» YouTube.
     # Ошибки в счётчик блокировки идут только если не вышло ни одним способом.
+    # Сначала способы, которым не нужен тяжёлый JavaScript-движок (он на бесплатном сервере съедает
+    # столько памяти, что Render перезапускает бота), и только потом стандартный.
     attempts = [(None, "стандартный")]
     if is_youtube:
-        attempts += [
+        attempts = [
             ({"youtube": {"player_client": ["android_vr"]}}, "android_vr"),
             ({"youtube": {"player_client": ["ios"]}}, "ios"),
+            (None, "стандартный"),
         ]
     last_error = None
     for extractor_args, label in attempts:
+        if is_youtube and extractor_args is None:
+            total_mb, _own = mem_numbers()
+            if total_mb is not None and total_mb > 400:
+                logging.info(f"Мало памяти ({total_mb:.0f} МБ), пропускаю способ с JavaScript-движком")
+                continue
         opts = dict(base)
         opts["logger"] = YtLogger(False)
         if extractor_args:
@@ -2706,7 +2833,7 @@ async def main():
     await setup_bot_profile()
     # продолжаем переносы, прерванные перезапуском бота
     asyncio.create_task(resume_all())
-    logging.info("Polling started")
+    logging.info(f"Polling started. Память при запуске: {mem_report()}")
     await dp.start_polling(bot)
 
 
