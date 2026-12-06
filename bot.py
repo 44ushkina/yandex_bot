@@ -494,6 +494,13 @@ def use_warp(opts, is_youtube):
         WARP_PROXY = None
         WARP_STATUS = "процесс WARP остановился"
         logging.warning("WARP: процесс остановился, YouTube снова идёт напрямую")
+    if is_youtube and not WARP_PROXY and not USER_PROXY and not WARP_DONE.is_set():
+        # сразу после запуска бота WARP ещё готовится: без него YouTube отвечает отказом (429/«вы бот»),
+        # поэтому подождём его (не дольше полутора минут)
+        for _ in range(90):
+            if WARP_DONE.is_set():
+                break
+            time.sleep(1)
     if is_youtube and WARP_PROXY:
         opts["proxy"] = WARP_PROXY
     return opts
@@ -1636,7 +1643,7 @@ def run_diagnostics(query):
     lines.append("")
     try:
         bc = bc_api_search(query)
-        lines.append(f"Bandcamp, поиск: результатов {len(bc)}")
+        lines.append(f"Bandcamp, поиск: результатов {len(bc)} (способ: {BC_LAST_METHOD})")
         for r in bc[:3]:
             lines.append(f"  • [{r['type']}] {_short(r['name'], 40)} — {_short(r['band'], 30)}")
         first = next((r for r in bc if r["type"] in ("a", "t")), None)
@@ -2904,10 +2911,12 @@ def bc_note(ok):
         logging.warning("Bandcamp не отвечает, пропускаю его 15 минут")
 
 
-def bc_api_search(text):
-    """Поиск на Bandcamp: список {'type': a/t/b, 'name', 'band', 'url'}. Бросает исключение при сбое сети."""
-    data = _get_json("https://bandcamp.com/api/fuzzysearch/1/autocomplete?q=" + urllib.parse.quote(text), timeout=12)
-    results = ((data or {}).get("auto") or {}).get("results") or []
+BC_LAST_METHOD = ""
+BC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+
+def _bc_parse_api(data):
+    results = ((data or {}).get("auto") or {}).get("results") or (data or {}).get("results") or []
     out = []
     for r in results:
         link = r.get("item_url_path") or r.get("item_url_root")
@@ -2918,6 +2927,82 @@ def bc_api_search(text):
             "band": r.get("band_name") or "", "url": link,
         })
     return out
+
+
+def _bc_parse_html(page):
+    """Запасной разбор обычной страницы поиска Bandcamp."""
+    out = []
+    for block in re.findall(r'<li class="searchresult.*?</li>', page, re.S):
+        kind = re.search(r'class="itemtype">\s*([A-Za-z]+)', block)
+        href = re.search(r'<div class="itemurl">\s*<a href="([^"]+)"', block) or \
+            re.search(r'<div class="heading">\s*<a href="([^"]+)"', block)
+        name = re.search(r'<div class="heading">\s*<a[^>]*>\s*(.*?)\s*</a>', block, re.S)
+        sub = re.search(r'<div class="subhead">(.*?)</div>', block, re.S)
+        if not (kind and href and name):
+            continue
+        typ = {"ALBUM": "a", "TRACK": "t", "ARTIST": "b"}.get(kind.group(1).upper())
+        if typ is None:
+            continue
+        subtext = html.unescape(re.sub(r"<[^>]+>", " ", sub.group(1) if sub else ""))
+        subtext = re.sub(r"\s+", " ", subtext).strip()
+        band = subtext.rsplit(" by ", 1)[-1] if " by " in subtext else subtext.replace("by ", "", 1)
+        if typ == "b":
+            band = html.unescape(re.sub(r"<[^>]+>", "", name.group(1))).strip()
+        out.append({
+            "type": typ, "name": html.unescape(re.sub(r"<[^>]+>", "", name.group(1))).strip(),
+            "band": band.strip(), "url": html.unescape(href.group(1)).split("?")[0],
+        })
+    return out
+
+
+def bc_api_search(text):
+    """
+    Поиск на Bandcamp: список {'type': a/t/b, 'name', 'band', 'url'}. Пробует три способа по очереди
+    (современный запрос, старый запрос, разбор страницы поиска). Бросает исключение, если не сработал ни один.
+    """
+    global BC_LAST_METHOD
+    errors = []
+    # 1) современный поисковый запрос сайта
+    try:
+        payload = json.dumps({"search_text": text, "search_filter": "", "full_page": False, "fan_id": None}).encode()
+        req = urllib.request.Request(
+            "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic", data=payload,
+            headers={"User-Agent": BC_UA, "Content-Type": "application/json", "Accept": "application/json",
+                     "Origin": "https://bandcamp.com", "Referer": "https://bandcamp.com/"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            out = _bc_parse_api(json.loads(resp.read().decode("utf-8")))
+        if out:
+            BC_LAST_METHOD = "elastic"
+            return out
+    except Exception as e:
+        errors.append(f"elastic: {str(e)[:80]}")
+    # 2) старый запрос
+    try:
+        req = urllib.request.Request(
+            "https://bandcamp.com/api/fuzzysearch/1/autocomplete?q=" + urllib.parse.quote(text),
+            headers={"User-Agent": BC_UA, "Accept": "application/json", "Referer": "https://bandcamp.com/"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            out = _bc_parse_api(json.loads(resp.read().decode("utf-8")))
+        if out:
+            BC_LAST_METHOD = "fuzzysearch"
+            return out
+    except Exception as e:
+        errors.append(f"fuzzy: {str(e)[:80]}")
+    # 3) обычная страница поиска
+    try:
+        req = urllib.request.Request(
+            "https://bandcamp.com/search?q=" + urllib.parse.quote(text),
+            headers={"User-Agent": BC_UA, "Accept": "text/html", "Accept-Language": "en-US,en;q=0.9"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            out = _bc_parse_html(resp.read(2_000_000).decode("utf-8", "replace"))
+        BC_LAST_METHOD = "html"
+        return out
+    except Exception as e:
+        errors.append(f"html: {str(e)[:80]}")
+    raise RuntimeError("; ".join(errors))
 
 
 def _bc_search(text):
