@@ -56,13 +56,28 @@ logging.basicConfig(level=logging.INFO)
 def mem_numbers():
     """(память всего контейнера в МБ, память самого бота в МБ); None, если узнать не удалось."""
     total = own = None
-    for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+    # реально занятая память процессов (anon). Кэш файлов в счёт не берём: система освобождает его сама,
+    # а раньше он создавал ложное впечатление, что памяти почти нет.
+    for path, key in (("/sys/fs/cgroup/memory.stat", "anon"), ("/sys/fs/cgroup/memory/memory.stat", "total_rss")):
         try:
             with open(path) as f:
-                total = int(f.read().strip()) / 1048576
-            break
+                for line in f:
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0] == key:
+                        total = int(parts[1]) / 1048576
+                        break
+            if total is not None:
+                break
         except Exception:
             pass
+    if total is None:
+        for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+            try:
+                with open(path) as f:
+                    total = int(f.read().strip()) / 1048576
+                break
+            except Exception:
+                pass
     try:
         with open("/proc/self/status") as f:
             for line in f:
@@ -126,6 +141,7 @@ for _src in ("/etc/secrets/cookies.txt", "cookies.txt"):
             logging.warning(f"Не удалось подготовить cookies: {_e}")
         break
 
+HEAVY_SKIPPED = False      # YouTube-способ с JavaScript пропущен из-за нехватки памяти: нужен перезапуск
 YT_BLOCK_MINUTES = 120     # на сколько пропускать YouTube после отказа
 YT_BLOCKED_UNTIL = 0.0
 
@@ -243,7 +259,8 @@ def ensure_js_runtime():
     """Скачивает (если нужно) Deno и подключает его к yt-dlp. Ошибки не должны ронять бота."""
     global JS_OPTS
     # ограничиваем память, которую может занять JavaScript-движок (иначе Render перезапускает бота)
-    os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=96")
+    # 96 МБ оказалось мало: движок падал на YouTube. Перед каждым скачиванием лимит подбирается по свободной памяти.
+    os.environ["DENO_V8_FLAGS"] = "--max-old-space-size=160"
     try:
         bin_dir = os.path.abspath("bin")
         deno_path = shutil.which("deno") or os.path.join(bin_dir, "deno")
@@ -1190,12 +1207,20 @@ def download_url(url):
             (None, "стандартный"),
         ]
     last_error = None
+    global HEAVY_SKIPPED
     for extractor_args, label in attempts:
         if is_youtube and extractor_args is None:
+            trim_memory()
             total_mb, _own = mem_numbers()
-            if total_mb is not None and total_mb > 400:
-                logging.info(f"Мало памяти ({total_mb:.0f} МБ), пропускаю способ с JavaScript-движком")
-                continue
+            if total_mb is not None:
+                heap = int(min(200, 505 - total_mb - 60))
+                if heap < 128:
+                    logging.info(f"Мало памяти ({total_mb:.0f} МБ), способ с JavaScript-движком пропущен")
+                    HEAVY_SKIPPED = True
+                    continue
+                os.environ["DENO_V8_FLAGS"] = f"--max-old-space-size={heap}"
+                HEAVY_SKIPPED = False
+                logging.info(f"JavaScript-движок: лимит {heap} МБ, занято {total_mb:.0f} МБ")
         opts = dict(base)
         opts["logger"] = YtLogger(False)
         if extractor_args:
@@ -1945,6 +1970,30 @@ async def load_state():
 
 async def resume_job(user_id, job):
     chat_id = job.get("chat_id")
+    if job.get("type") == "album":
+        indices = [int(i) for i in (job.get("indices") or [])]
+        item = job.get("item") or {}
+        if not chat_id or not indices or not item:
+            return
+        try:
+            full = await asyncio.to_thread(with_retry, album_load, item, tries=3)
+        except Exception as e:
+            logging.warning(f"Не удалось заново открыть альбом для продолжения: {e}")
+            await tg_call(
+                bot.send_message, chat_id,
+                "❌ Бот перезапускался, но не смог заново открыть альбом. Найдите его ещё раз: /album",
+            )
+            return
+        album_sel[user_id] = full
+        await tg_call(
+            bot.send_message, chat_id,
+            "♻️ Бот перезапускался (бесплатный сервер иногда так делает). Продолжаю альбом "
+            f"«{html.escape(item.get('title', ''))}» с трека №{indices[0] + 1}. "
+            "Итоговый отчёт будет только по оставшейся части.",
+        )
+        await start_album_job(chat_id, user_id, indices, deep=bool(job.get("deep")),
+                              resumed=True, retried=job.get("retried"))
+        return
     link = job.get("link") or {}
     nxt = int(job.get("next") or 1)
     end = int(job.get("end") or 0)
@@ -2005,13 +2054,13 @@ async def maybe_restart_for_memory():
     """Если памяти почти не осталось, бот сам перезапускается между треками и продолжает перенос."""
     total, own = mem_numbers()
     over = (own is not None and own > RESTART_OWN_MB) or (total is not None and total > RESTART_TOTAL_MB)
-    if not over:
+    if not over and not HEAVY_SKIPPED:
         return
     try:
         last = float(os.environ.get("BOT_RESTARTED_AT", "0") or 0)
     except ValueError:
         last = 0.0
-    if time.time() - last < MIN_RESTART_GAP:
+    if time.time() - last < (90 if HEAVY_SKIPPED else MIN_RESTART_GAP):
         return
     logging.warning(f"Памяти мало ({mem_report()}): перезапускаю бота между треками, перенос продолжится сам")
     await persist_state(force=True)
@@ -2749,7 +2798,7 @@ def album_card_kb(sel):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def album_job(chat_id, user_id, indices, deep=False):
+async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retried=None):
     """Переносит выбранные треки альбома (индексы с нуля). deep=True: глубокий поиск недостающих."""
     sel = album_sel.get(user_id)
     if not sel:
@@ -2758,8 +2807,14 @@ async def album_job(chat_id, user_id, indices, deep=False):
         return
     stop_event = stop_events[user_id]
     tracks = sel["tracks"]
+    indices = list(indices)
     count = len(indices)
     title_escaped = html.escape(f"{sel['artist']} — {sel['title']}")
+    item_min = {k: sel.get(k) for k in ("src", "id", "title", "artist", "artist_id", "year", "date", "cover", "count", "kind")}
+    job = {"type": "album", "chat_id": chat_id, "item": item_min, "indices": list(indices),
+           "deep": deep, "retried": retried}
+    job_state[user_id] = job
+    await persist_state(force=True)
 
     if WORK_LOCK.locked():
         queue_ids.append(user_id)
@@ -2785,7 +2840,7 @@ async def album_job(chat_id, user_id, indices, deep=False):
             album_cover = await asyncio.to_thread(
                 prepare_cover, sel.get("cover"), f"al{sel['src']}{sel['id']}"
             )
-            if not deep and sel.get("cover"):
+            if not deep and not resumed and sel.get("cover"):
                 try:
                     await tg_call(
                         bot.send_photo, chat_id, photo=sel["cover"],
@@ -2872,6 +2927,18 @@ async def album_job(chat_id, user_id, indices, deep=False):
                 last_done = idx + 1
                 trim_memory()
                 logging.info(f"Память после трека альбома №{idx + 1}: {mem_report()}")
+                this_failed = bool(failed_idx) and failed_idx[-1][0] == idx
+                if this_failed and HEAVY_SKIPPED and retried != idx and not stop_event.is_set():
+                    # трек не скачался из-за нехватки памяти: перезапускаемся и пробуем его ещё раз
+                    failed_idx.pop()
+                    job["indices"] = indices[offset:]
+                    job["retried"] = idx
+                    await maybe_restart_for_memory()
+                    failed_idx.append((idx, "не хватило памяти для скачивания"))
+                job["indices"] = indices[offset + 1:]
+                await persist_state()
+                if offset + 1 < count and not stop_event.is_set():
+                    await maybe_restart_for_memory()
                 pause = 3 + (10 if (offset + 1) % 5 == 0 else 0)
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=pause)
@@ -2884,6 +2951,9 @@ async def album_job(chat_id, user_id, indices, deep=False):
             queue_ids.remove(user_id)
         if album_cover and os.path.exists(album_cover):
             os.remove(album_cover)
+
+    job_state.pop(user_id, None)
+    await persist_state(force=True)
 
     # --- итог ---
     done_text = "⏹ Перенос остановлен." if stopped else "✅ Альбом обработан."
@@ -2918,13 +2988,13 @@ async def album_job(chat_id, user_id, indices, deep=False):
     )
 
 
-async def start_album_job(chat_id, user_id, indices, deep=False):
+async def start_album_job(chat_id, user_id, indices, deep=False, resumed=False, retried=None):
     task = active_jobs.get(user_id)
     if task and not task.done():
         await bot.send_message(chat_id, "⏳ Перенос уже идёт. Остановить его можно командой /stop.")
         return
     stop_events[user_id] = asyncio.Event()
-    active_jobs[user_id] = asyncio.create_task(album_job(chat_id, user_id, indices, deep))
+    active_jobs[user_id] = asyncio.create_task(album_job(chat_id, user_id, indices, deep, resumed, retried))
 
 
 # ---------- команды ----------
