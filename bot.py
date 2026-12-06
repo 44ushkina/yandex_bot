@@ -12,6 +12,7 @@ if __name__ == "__main__" and sys.platform.startswith("linux") and "MALLOC_ARENA
         pass
 
 import gc
+import threading
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 import urllib.parse
@@ -427,6 +428,63 @@ def ensure_warp():
     except (Exception, SystemExit) as e:
         WARP_STATUS = f"не удалось запустить: {str(e)[:200]}"
         logging.warning(f"WARP: {WARP_STATUS}")
+
+
+WARP_ROTATIONS = []        # когда меняли «личность» WARP (время), чтобы не делать это слишком часто
+WARP_ROTATE_LOCK = threading.Lock()
+
+
+def rotate_warp():
+    """
+    YouTube иногда помечает адрес WARP как «бот» (Sign in to confirm you're not a bot). Тогда бот
+    регистрирует новый бесплатный WARP-аккаунт, чтобы получить другой адрес. Не чаще раза в 10 минут
+    и не больше 4 раз в час. Возвращает True, если новый WARP запущен и YouTube через него отвечает.
+    """
+    global WARP_PROXY, WARP_STATUS, _warp_proc
+    if USER_PROXY or not WARP_PROXY:
+        return False
+    with WARP_ROTATE_LOCK:
+        now = time.time()
+        WARP_ROTATIONS[:] = [t for t in WARP_ROTATIONS if now - t < 3600]
+        if len(WARP_ROTATIONS) >= 4 or (WARP_ROTATIONS and now - WARP_ROTATIONS[-1] < 600):
+            return False
+        WARP_ROTATIONS.append(now)
+        work_dir = os.path.join(os.path.abspath("bin"), "warp")
+        old_dir = work_dir + "_old"
+        logging.warning("YouTube пометил адрес WARP как бота: пробую получить новый адрес WARP")
+        try:
+            if _warp_proc is not None:
+                _warp_proc.terminate()
+                try:
+                    _warp_proc.wait(timeout=10)
+                except Exception:
+                    pass
+            shutil.rmtree(old_dir, ignore_errors=True)
+            if os.path.isdir(work_dir):
+                os.rename(work_dir, old_dir)
+            WARP_PROXY = None
+            ensure_warp()
+            if WARP_PROXY:
+                shutil.rmtree(old_dir, ignore_errors=True)
+                global YT_BLOCKED_UNTIL
+                YT_BLOCKED_UNTIL = 0.0
+                return True
+            # новый адрес не заработал: возвращаем прежний
+            shutil.rmtree(work_dir, ignore_errors=True)
+            if os.path.isdir(old_dir):
+                os.rename(old_dir, work_dir)
+            ensure_warp()
+            return False
+        except Exception as e:
+            logging.warning(f"Не удалось сменить адрес WARP: {e}")
+            try:
+                if not os.path.isdir(work_dir) and os.path.isdir(old_dir):
+                    os.rename(old_dir, work_dir)
+                if not WARP_PROXY:
+                    ensure_warp()
+            except Exception:
+                pass
+            return False
 
 
 def use_warp(opts, is_youtube):
@@ -1173,7 +1231,7 @@ def search_candidates(query, artist_words, first_artist_words, title_core_words,
     return strict, relaxed, stats
 
 
-def download_url(url):
+def download_url(url, _rotated=False):
     """Скачивает конкретную ссылку и возвращает путь к mp3 или None."""
     is_youtube = "youtube.com" in url or "youtu.be" in url
     base = {
@@ -1245,6 +1303,11 @@ def download_url(url):
                 break
             logging.info(f"YouTube, способ «{label}» не сработал: {text[:120]}")
     if last_error is not None:
+        text_err = str(last_error)
+        if is_youtube and not _rotated and ("Sign in to confirm" in text_err or "not a bot" in text_err):
+            if rotate_warp():
+                logging.info("Новый адрес WARP получен, пробую скачать ещё раз")
+                return download_url(url, True)
         if not note_yt_error(last_error, is_youtube):
             logging.warning(f"Ошибка скачивания {url}: {last_error}")
     return None
@@ -1568,6 +1631,23 @@ def run_diagnostics(query):
     drm = sum(1 for m in cap3.msgs if "DRM" in m)
     if drm:
         lines.append(f"  ! {drm} рез. закрыты защитой (DRM)")
+
+    # --- Bandcamp: поиск и открытие страницы ---
+    lines.append("")
+    try:
+        bc = bc_api_search(query)
+        lines.append(f"Bandcamp, поиск: результатов {len(bc)}")
+        for r in bc[:3]:
+            lines.append(f"  • [{r['type']}] {_short(r['name'], 40)} — {_short(r['band'], 30)}")
+        first = next((r for r in bc if r["type"] in ("a", "t")), None)
+        if first:
+            with yt_dlp.YoutubeDL({"quiet": True, "skip_download": True, "extract_flat": "in_playlist",
+                                   "socket_timeout": 20, "logger": CaptureLogger()}) as ydl:
+                inf = ydl.extract_info(first["url"], download=False)
+            n = len((inf or {}).get("entries") or []) or 1
+            lines.append(f"Bandcamp, страница открылась: треков {n}")
+    except Exception as e:
+        lines.append(f"Bandcamp: ошибка {_short(str(e), 120)}")
     return "\n".join(lines)
 
 
@@ -2567,7 +2647,7 @@ ALBUM_PROMPT = (
     "<code>Исполнитель - Название альбома</code>\n\n"
     "Список альбомов и треков я беру из каталогов Deezer и iTunes, обложка тоже оттуда "
     "(в высоком качестве). Затем каждый трек ищу так же, как в плейлистах: "
-    "SoundCloud и YouTube, с проверкой длительности по каталогу."
+    "SoundCloud, YouTube и Bandcamp, с проверкой длительности по каталогу."
 )
 ALBUM_MAX_TRACKS = 80      # больше треков в одном альбоме не берём
 ALBUM_LIST_LIMIT = 12      # сколько альбомов показываем в списке
@@ -2798,6 +2878,150 @@ def album_card_kb(sel):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+# ---------- Bandcamp: дополнительный источник для альбомов ----------
+# Bandcamp часто хранит официальные версии треков независимых артистов. Подключён осторожно:
+# любые сбои только отключают источник (на 15 минут после трёх ошибок подряд), а основной поиск
+# по SoundCloud и YouTube работает как раньше. Используется в альбомах: сначала ищется весь альбом
+# на Bandcamp, потом для не найденных треков пробуется поиск отдельного трека.
+BC_FAILS = 0
+BC_FAIL_UNTIL = 0.0
+BC_DIFF = 12          # допустимая разница длительности с каталогом, секунд
+
+
+def bc_available():
+    return time.time() >= BC_FAIL_UNTIL
+
+
+def bc_note(ok):
+    global BC_FAILS, BC_FAIL_UNTIL
+    if ok:
+        BC_FAILS = 0
+        return
+    BC_FAILS += 1
+    if BC_FAILS >= 3:
+        BC_FAILS = 0
+        BC_FAIL_UNTIL = time.time() + 900
+        logging.warning("Bandcamp не отвечает, пропускаю его 15 минут")
+
+
+def bc_api_search(text):
+    """Поиск на Bandcamp: список {'type': a/t/b, 'name', 'band', 'url'}. Бросает исключение при сбое сети."""
+    data = _get_json("https://bandcamp.com/api/fuzzysearch/1/autocomplete?q=" + urllib.parse.quote(text), timeout=12)
+    results = ((data or {}).get("auto") or {}).get("results") or []
+    out = []
+    for r in results:
+        link = r.get("item_url_path") or r.get("item_url_root")
+        if not link:
+            continue
+        out.append({
+            "type": r.get("type"), "name": r.get("name") or "",
+            "band": r.get("band_name") or "", "url": link,
+        })
+    return out
+
+
+def _bc_search(text):
+    if not bc_available():
+        return []
+    try:
+        res = bc_api_search(text)
+        bc_note(True)
+        return res
+    except Exception as e:
+        bc_note(False)
+        logging.info(f"Bandcamp, поиск «{text[:50]}»: {e}")
+        return []
+
+
+def _core(text):
+    core = re.sub(r"[\(\[].*?[\)\]]", " ", text or "").strip()
+    return core or (text or "")
+
+
+def _same_words(a, b, need=0.8):
+    aw, bw = norm_words(_core(a)), norm_words(_core(b))
+    if not aw or not bw:
+        return False
+    return fuzzy_overlap(aw, bw) >= need and fuzzy_overlap(bw, aw) >= need
+
+
+def _band_ok(band, artists):
+    """Название группы на Bandcamp должно входить в исполнителей трека."""
+    bw = norm_words(band)
+    return bool(bw) and fuzzy_overlap(bw, norm_words(artists)) >= 0.8
+
+
+def probe_duration(path):
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=20,
+        )
+        return float(r.stdout.strip())
+    except Exception:
+        return None
+
+
+def bc_download(url, orig_duration):
+    """Скачивает страницу трека Bandcamp и проверяет длительность по каталогу. Путь или None."""
+    path = download_url(url)
+    if not path:
+        return None
+    dur = probe_duration(path)
+    if orig_duration and dur and abs(dur - orig_duration) > BC_DIFF:
+        logging.info(f"Bandcamp: длительность {dur:.0f} с вместо {orig_duration:.0f} с, пропускаю")
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return None
+    return path
+
+
+def bandcamp_album_map(sel):
+    """Ищет альбом целиком на Bandcamp. Возвращает {индекс трека в каталоге: ссылка на трек}."""
+    res = _bc_search(f"{sel['artist']} {sel['title']}")
+    album_url = None
+    for r in res:
+        if r["type"] == "a" and _band_ok(r["band"], sel["artist"]) and _same_words(r["name"], sel["title"]):
+            album_url = r["url"]
+            break
+    if not album_url:
+        return {}
+    opts = {
+        "quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": "in_playlist",
+        "socket_timeout": 20, "logger": YtLogger(False),
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(album_url, download=False)
+    except Exception as e:
+        bc_note(False)
+        logging.info(f"Bandcamp, альбом не открылся: {str(e)[:150]}")
+        return {}
+    entries = [e for e in ((info or {}).get("entries") or []) if e and (e.get("url") or e.get("webpage_url"))]
+    mapping = {}
+    for idx, t in enumerate(sel["tracks"]):
+        for e in entries:
+            if _same_words(e.get("title") or "", t["title"]):
+                mapping[idx] = e.get("url") or e.get("webpage_url")
+                break
+    logging.info(f"Bandcamp: альбом найден ({album_url}), сопоставлено треков: {len(mapping)} из {len(sel['tracks'])}")
+    return mapping
+
+
+def bandcamp_track_fallback(artists, title, orig_duration):
+    """Запасной поиск отдельного трека на Bandcamp. Путь к mp3 или None."""
+    first = artists.split(",")[0].strip()
+    for r in _bc_search(f"{first} {_core(title)}"):
+        if r["type"] == "t" and _band_ok(r["band"], artists) and _same_words(r["name"], title):
+            path = bc_download(r["url"], orig_duration)
+            if path:
+                logging.info(f"Bandcamp: найден отдельный трек «{r['name']}»")
+                return path
+    return None
+
+
 async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retried=None):
     """Переносит выбранные треки альбома (индексы с нуля). deep=True: глубокий поиск недостающих."""
     sel = album_sel.get(user_id)
@@ -2840,6 +3064,12 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
             album_cover = await asyncio.to_thread(
                 prepare_cover, sel.get("cover"), f"al{sel['src']}{sel['id']}"
             )
+            bc_map = {}
+            if bc_available():
+                try:
+                    bc_map = await asyncio.wait_for(asyncio.to_thread(bandcamp_album_map, sel), timeout=60)
+                except Exception as e:
+                    logging.info(f"Bandcamp: поиск альбома не удался: {e}")
             if not deep and not resumed and sel.get("cover"):
                 try:
                     await tg_call(
@@ -2878,9 +3108,18 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                         continue
 
                     async def search_work():
+                        # альбом нашёлся на Bandcamp целиком: берём трек оттуда (быстро и без поиска)
+                        if idx in bc_map:
+                            bp = await asyncio.to_thread(bc_download, bc_map[idx], duration)
+                            if bp:
+                                return [(bp, None)], None
                         found, why = await asyncio.to_thread(
                             download_track_public, artists, title, duration, deep
                         )
+                        if not found and bc_available():
+                            bp = await asyncio.to_thread(bandcamp_track_fallback, artists, title, duration)
+                            if bp:
+                                return [(bp, None)], None
                         if not found and deep:
                             found = await asyncio.to_thread(deep_search_track, artists, title, duration)
                             why = None if found else "глубокий поиск тоже ничего не нашёл"
@@ -2939,7 +3178,7 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                 await persist_state()
                 if offset + 1 < count and not stop_event.is_set():
                     await maybe_restart_for_memory()
-                pause = 3 + (10 if (offset + 1) % 5 == 0 else 0)
+                pause = 2 + (6 if (offset + 1) % 6 == 0 else 0)
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=pause)
                 except asyncio.TimeoutError:
