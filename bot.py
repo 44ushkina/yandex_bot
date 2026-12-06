@@ -1577,7 +1577,7 @@ MENU_TEXT = (
     "Я переношу плейлисты из Яндекс Музыки в Telegram: название, исполнитель, "
     "обложка и сам трек.\n\n"
     "<b>Как начать</b>\n"
-    "Отправьте мне ссылку на плейлист или нажмите «Найти один трек».\n\n"
+    "Отправьте мне ссылку на плейлист, нажмите «Найти один трек» или «Найти альбом».\n\n"
     "Нужна помощь со ссылкой? Загляните в раздел «Помощь» ниже 👇"
 )
 
@@ -1664,7 +1664,7 @@ def fmt_dur(seconds):
 
 def menu_kb():
     return kb(
-        [btn("🔍 Найти один трек", "single")],
+        [btn("🔍 Найти один трек", "single"), btn("💿 Найти альбом", "album")],
         [btn("📖 Как это работает", "info:how:menu"), btn("⏱ Время и фон", "info:time:menu")],
         [btn("🔎 О поиске", "info:search:menu"), btn("❓ Помощь", "info:help:menu")],
     )
@@ -2329,11 +2329,11 @@ async def show_raw(msg, user_id, query, note=""):
 
 async def do_single_search(message, query):
     user_id = message.from_user.id
-    single_wait.discard(user_id)
+    clear_waits(user_id)
     query = (query or "").strip()
     if len(query) < 2:
         await message.answer("Напишите исполнителя и название, например: <code>Исполнитель - Название</code>")
-        single_wait.add(user_id)
+        want_single(user_id)
         return
     single_query[user_id] = query
     wait = await message.answer("🔎 Ищу в каталогах (Яндекс Музыка, Deezer)...")
@@ -2510,6 +2510,423 @@ async def raw_job(chat_id, user_id, index):
         trim_memory()
 
 
+# ---------- поиск и перенос альбома ----------
+ALBUM_PROMPT = (
+    "💿 <b>Поиск альбома</b>\n\n"
+    "Отправьте исполнителя или исполнителя и название альбома, например:\n"
+    "<code>Исполнитель</code>\n"
+    "<code>Исполнитель - Название альбома</code>\n\n"
+    "Список альбомов и треков я беру из каталогов Deezer и iTunes, обложка тоже оттуда "
+    "(в высоком качестве). Затем каждый трек ищу так же, как в плейлистах: "
+    "SoundCloud и YouTube, с проверкой длительности по каталогу."
+)
+ALBUM_MAX_TRACKS = 80      # больше треков в одном альбоме не берём
+ALBUM_LIST_LIMIT = 12      # сколько альбомов показываем в списке
+album_wait = set()         # кто сейчас должен прислать запрос для поиска альбома
+album_results = {}         # user_id -> список найденных альбомов
+album_sel = {}             # user_id -> выбранный альбом вместе с треками
+album_busy = set()
+
+
+def want_single(user_id):
+    album_wait.discard(user_id)
+    single_wait.add(user_id)
+
+
+def clear_waits(user_id):
+    single_wait.discard(user_id)
+    album_wait.discard(user_id)
+
+
+def _get_json(url, timeout=15):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _year(date_text):
+    m = re.match(r"(\d{4})", date_text or "")
+    return m.group(1) if m else ""
+
+
+def _album_item(src, aid, title, artist, artist_id, date, cover, count=None, kind=""):
+    return {
+        "src": src, "id": str(aid), "title": title or "", "artist": artist or "",
+        "artist_id": str(artist_id) if artist_id else "", "year": _year(date),
+        "date": date or "", "cover": cover, "count": count, "kind": kind,
+    }
+
+
+def deezer_album_search(text, limit=10):
+    data = _get_json(f"https://api.deezer.com/search/album?limit={limit}&q={urllib.parse.quote(text)}")
+    out = []
+    for a in data.get("data") or []:
+        out.append(_album_item(
+            "dz", a.get("id"), a.get("title"), (a.get("artist") or {}).get("name"),
+            (a.get("artist") or {}).get("id"), a.get("release_date"),
+            a.get("cover_xl") or a.get("cover_big") or a.get("cover"),
+            a.get("nb_tracks"), a.get("record_type") or "",
+        ))
+    return out
+
+
+def itunes_album_search(text, limit=10):
+    data = _get_json(
+        "https://itunes.apple.com/search?media=music&entity=album&limit=%d&term=%s"
+        % (limit, urllib.parse.quote(text))
+    )
+    out = []
+    for a in data.get("results") or []:
+        if a.get("wrapperType") != "collection":
+            continue
+        cover = (a.get("artworkUrl100") or "").replace("100x100bb", "1000x1000bb")
+        out.append(_album_item(
+            "it", a.get("collectionId"), a.get("collectionName"), a.get("artistName"),
+            a.get("artistId"), a.get("releaseDate"), cover, a.get("trackCount"), "",
+        ))
+    return out
+
+
+def album_search(text):
+    """Альбомы из Deezer и iTunes без повторов. Любой каталог может отказать, это не страшно."""
+    merged, seen = [], set()
+    for name, fn in (("Deezer", deezer_album_search), ("iTunes", itunes_album_search)):
+        try:
+            items = fn(text)
+        except Exception as e:
+            logging.warning(f"Поиск альбомов, {name}: {e}")
+            continue
+        for it in items:
+            key = squash(it["artist"] + it["title"])
+            if not it["title"] or key in seen:
+                continue
+            seen.add(key)
+            merged.append(it)
+    return merged[:ALBUM_LIST_LIMIT]
+
+
+def artist_albums(item):
+    """Все альбомы исполнителя выбранного альбома, от новых к старым, без повторов."""
+    out = []
+    if item["src"] == "dz" and item["artist_id"]:
+        data = _get_json(f"https://api.deezer.com/artist/{item['artist_id']}/albums?limit=100")
+        for a in data.get("data") or []:
+            if (a.get("record_type") or "") not in ("album", "ep"):
+                continue
+            out.append(_album_item(
+                "dz", a.get("id"), a.get("title"), item["artist"], item["artist_id"],
+                a.get("release_date"), a.get("cover_xl") or a.get("cover_big") or a.get("cover"),
+                None, a.get("record_type") or "",
+            ))
+    elif item["src"] == "it" and item["artist_id"]:
+        data = _get_json(
+            f"https://itunes.apple.com/lookup?id={item['artist_id']}&entity=album&limit=100"
+        )
+        for a in data.get("results") or []:
+            if a.get("wrapperType") != "collection":
+                continue
+            cover = (a.get("artworkUrl100") or "").replace("100x100bb", "1000x1000bb")
+            out.append(_album_item(
+                "it", a.get("collectionId"), a.get("collectionName"), a.get("artistName"),
+                item["artist_id"], a.get("releaseDate"), cover, a.get("trackCount"), "",
+            ))
+    out.sort(key=lambda a: a["date"], reverse=True)
+    seen, res = set(), []
+    for a in out:
+        key = squash(a["title"])
+        if key in seen:
+            continue
+        seen.add(key)
+        res.append(a)
+    return res[:ALBUM_LIST_LIMIT * 2]
+
+
+def album_load(item):
+    """Дополняет альбом списком треков: [{'id','title','artists','duration'}]. Порядок как на альбоме."""
+    tracks = []
+    if item["src"] == "dz":
+        info = _get_json(f"https://api.deezer.com/album/{item['id']}")
+        data = _get_json(f"https://api.deezer.com/album/{item['id']}/tracks?limit=200")
+        rows = sorted(
+            data.get("data") or [],
+            key=lambda t: (t.get("disk_number") or 1, t.get("track_position") or 0),
+        )
+        for t in rows:
+            tracks.append({
+                "id": str(t.get("id")), "title": t.get("title") or "",
+                "artists": (t.get("artist") or {}).get("name") or item["artist"],
+                "duration": t.get("duration") or None,
+            })
+        cover = info.get("cover_xl") or info.get("cover_big") or item.get("cover")
+        date = info.get("release_date") or item["date"]
+    else:
+        data = _get_json(f"https://itunes.apple.com/lookup?id={item['id']}&entity=song&limit=200")
+        rows = [r for r in (data.get("results") or []) if r.get("wrapperType") == "track"]
+        rows.sort(key=lambda t: (t.get("discNumber") or 1, t.get("trackNumber") or 0))
+        for t in rows:
+            ms = t.get("trackTimeMillis")
+            tracks.append({
+                "id": str(t.get("trackId")), "title": t.get("trackName") or "",
+                "artists": t.get("artistName") or item["artist"],
+                "duration": (ms / 1000) if ms else None,
+            })
+        cover = item.get("cover")
+        date = item["date"]
+    full = dict(item)
+    full["cover"] = cover
+    full["year"] = _year(date) or item["year"]
+    full["tracks"] = tracks
+    return full
+
+
+def album_label(a):
+    year = f" ({a['year']})" if a["year"] else ""
+    kind = " · EP" if a.get("kind") == "ep" else ""
+    count = f" · {a['count']} тр." if a.get("count") else ""
+    return f"{a['artist']} — {a['title']}{year}{kind}{count}"
+
+
+def album_list_view(items, note=""):
+    rows = [[btn(album_label(a)[:60], f"alsel:{i}")] for i, a in enumerate(items)]
+    rows.append([btn("🔍 Другой запрос", "album"), btn("🏠 Меню", "back:menu")])
+    text = (
+        f"{note}💿 <b>Выберите альбом</b>\n"
+        "Если нужного нет, попробуйте написать название иначе или добавьте исполнителя."
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def do_album_search(message, query):
+    user_id = message.from_user.id
+    album_wait.discard(user_id)
+    query = (query or "").strip()
+    if len(query) < 2:
+        await message.answer("Напишите исполнителя или «Исполнитель - Альбом».")
+        album_wait.add(user_id)
+        return
+    wait = await message.answer("🔎 Ищу альбомы (Deezer, iTunes)...")
+    try:
+        items = await asyncio.to_thread(album_search, query)
+    except Exception as e:
+        logging.warning(f"Поиск альбомов не удался: {e}")
+        items = []
+    if not items:
+        await wait.edit_text(
+            "😕 Альбомов не нашлось. Проверьте написание или попробуйте латиницей / по-русски.",
+            reply_markup=kb([btn("🔍 Искать снова", "album")], [btn("🏠 Меню", "back:menu")]),
+        )
+        return
+    album_results[user_id] = items
+    text, markup = album_list_view(items)
+    await wait.edit_text(text, reply_markup=markup)
+
+
+def album_card(sel):
+    tracks = sel["tracks"]
+    total = sum(t["duration"] or 0 for t in tracks)
+    year = f" ({sel['year']})" if sel["year"] else ""
+    lines = [
+        f"💿 <b>{html.escape(sel['title'])}</b>{year}",
+        f"👤 {html.escape(sel['artist'])}",
+        f"🎵 Треков: {len(tracks)} · {fmt_dur(total)}",
+        "",
+    ]
+    for i, t in enumerate(tracks[:40], 1):
+        lines.append(f"{i}. {html.escape(t['title'])} · {fmt_dur(t['duration'])}")
+    if len(tracks) > 40:
+        lines.append(f"… и ещё {len(tracks) - 40}")
+    if len(tracks) > ALBUM_MAX_TRACKS:
+        lines.append(f"\n⚠️ Будут перенесены только первые {ALBUM_MAX_TRACKS} треков.")
+    lines.append("\n<i>Поиск каждого трека занимает около минуты. Telegram можно закрыть.</i>")
+    return "\n".join(lines)
+
+
+def album_card_kb(sel):
+    rows = [[btn(f"⬇️ Скачать весь альбом ({min(len(sel['tracks']), ALBUM_MAX_TRACKS)})", "alrun")]]
+    if sel.get("artist_id"):
+        rows.append([btn("👤 Все альбомы исполнителя", "alart")])
+    rows.append([btn("⬅️ К списку", "allist"), btn("🏠 Меню", "back:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def album_job(chat_id, user_id, indices, deep=False):
+    """Переносит выбранные треки альбома (индексы с нуля). deep=True: глубокий поиск недостающих."""
+    sel = album_sel.get(user_id)
+    if not sel:
+        await bot.send_message(chat_id, "Список устарел. Начните поиск альбома заново.",
+                               reply_markup=kb([btn("💿 Найти альбом", "album")]))
+        return
+    stop_event = stop_events[user_id]
+    tracks = sel["tracks"]
+    count = len(indices)
+    title_escaped = html.escape(f"{sel['artist']} — {sel['title']}")
+
+    if WORK_LOCK.locked():
+        queue_ids.append(user_id)
+        status = await bot.send_message(
+            chat_id,
+            f"⏳ Сейчас идёт перенос для другого пользователя.\nВы в очереди, перед вами: "
+            f"<b>{len(queue_ids)}</b>.\nНачну сам, как только освобожусь. Telegram можно закрыть.",
+            reply_markup=STOP_KB,
+        )
+    else:
+        status = await bot.send_message(chat_id, "🚀 Запускаю перенос альбома...", reply_markup=STOP_KB)
+
+    ok, failed_idx, flagged = 0, [], []
+    stopped = False
+    last_done = 0
+    album_cover = None
+    try:
+        async with WORK_LOCK:
+            if user_id in queue_ids:
+                queue_ids.remove(user_id)
+
+            # обложка альбома: одна на все треки (миниатюра) и красивое фото в начале
+            album_cover = await asyncio.to_thread(
+                prepare_cover, sel.get("cover"), f"al{sel['src']}{sel['id']}"
+            )
+            if not deep and sel.get("cover"):
+                try:
+                    await tg_call(
+                        bot.send_photo, chat_id, photo=sel["cover"],
+                        caption=f"💿 <b>{title_escaped}</b>"
+                                + (f" ({sel['year']})" if sel["year"] else "")
+                                + f"\n🎵 Треков: {len(tracks)}",
+                    )
+                except Exception as e:
+                    logging.info(f"Обложка альбома не отправилась: {e}")
+
+            for offset, idx in enumerate(indices):
+                if stop_event.is_set():
+                    stopped = True
+                    break
+                t = tracks[idx]
+                title, artists, duration = t["title"], t["artists"], t["duration"]
+                file_paths = []
+                try:
+                    await safe_edit(
+                        chat_id, status.message_id,
+                        f"⏳ <b>{'Глубокий поиск' if deep else 'Перенос альбома'}</b>\n"
+                        f"💿 {title_escaped}\n\n"
+                        f"{progress_bar(offset, count)} {int(100 * offset / count)}%\n"
+                        f"Трек <b>{idx + 1}</b> ({offset + 1} из {count})\n\n"
+                        f"🎵 {html.escape(artists)} — {html.escape(title)}\n\n"
+                        f"✅ Загружено: {ok}   🔍 Не найдено: {len(failed_idx)}\n"
+                        "<i>Поиск лучшей версии может занимать минуту и больше.</i>",
+                        reply_markup=STOP_KB,
+                    )
+                    ckey = f"{sel['src']}:{t['id']}"
+                    if await send_cached(chat_id, ckey):
+                        ok += 1
+                        last_done = idx + 1
+                        await asyncio.sleep(1)
+                        continue
+
+                    async def search_work():
+                        found, why = await asyncio.to_thread(
+                            download_track_public, artists, title, duration, deep
+                        )
+                        if not found and deep:
+                            found = await asyncio.to_thread(deep_search_track, artists, title, duration)
+                            why = None if found else "глубокий поиск тоже ничего не нашёл"
+                        return found, why
+
+                    work = asyncio.ensure_future(search_work())
+                    stop_wait = asyncio.ensure_future(stop_event.wait())
+                    await asyncio.wait({work, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+                    if not work.done():
+                        def _discard(task):
+                            try:
+                                for fp_, _n in task.result()[0]:
+                                    if fp_ and os.path.exists(fp_):
+                                        os.remove(fp_)
+                            except BaseException:
+                                pass
+                        work.add_done_callback(_discard)
+                        stopped = True
+                        break
+                    stop_wait.cancel()
+                    files, hint = work.result()
+                    file_paths = [fp for fp, _ in files]
+                    if files:
+                        for fp, note in files:
+                            sent_msg = await send_audio_retry(
+                                chat_id, fp, title, artists, album_cover,
+                                f"⚠️ {html.escape(note)}" if note else None,
+                            )
+                            if len(files) == 1 and not note:
+                                remember_file(ckey, sent_msg)
+                        ok += 1
+                        if any(n for _, n in files):
+                            flagged.append(f"№{idx + 1}: {title} (прислано вариантов: {len(files)})")
+                    else:
+                        failed_idx.append((idx, hint))
+                except Exception as e:
+                    logging.exception("Ошибка на треке альбома")
+                    failed_idx.append((idx, f"ошибка: {e}"))
+                finally:
+                    for p in file_paths:
+                        if p and os.path.exists(p):
+                            os.remove(p)
+
+                last_done = idx + 1
+                trim_memory()
+                logging.info(f"Память после трека альбома №{idx + 1}: {mem_report()}")
+                pause = 3 + (10 if (offset + 1) % 5 == 0 else 0)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=pause)
+                except asyncio.TimeoutError:
+                    pass
+    except Exception:
+        logging.exception("Сбой задачи переноса альбома")
+    finally:
+        if user_id in queue_ids:
+            queue_ids.remove(user_id)
+        if album_cover and os.path.exists(album_cover):
+            os.remove(album_cover)
+
+    # --- итог ---
+    done_text = "⏹ Перенос остановлен." if stopped else "✅ Альбом обработан."
+    await safe_edit(chat_id, status.message_id, done_text)
+    lines = [
+        f"{'⏹ <b>Остановлено</b>' if stopped else '✅ <b>Альбом готов</b>'}: {title_escaped}",
+        f"🎵 Загружено: <b>{ok}</b> из {count}",
+    ]
+    if flagged:
+        lines.append(f"⚠️ Возможно другая версия: {len(flagged)}")
+    if failed_idx:
+        lines.append(f"🔍 Не найдено: {len(failed_idx)}")
+        if yt_is_blocked():
+            lines.append("ℹ️ YouTube сейчас не отвечает серверу бота, поэтому часть треков могла не найтись.")
+        lines.append("")
+        for idx, hint in failed_idx[:20]:
+            tt = tracks[idx]
+            lines.append(html.escape(f"№{idx + 1}: {tt['title']}" + (f" ({hint})" if hint else "")))
+    if flagged:
+        lines.append("")
+        lines.append("⚠️ Проверьте на слух:")
+        lines.extend(html.escape(x) for x in flagged[:15])
+
+    rows = []
+    if failed_idx and not deep:
+        sel["failed"] = [i for i, _ in failed_idx]
+        rows.append([btn(f"🔎 Глубокий поиск для недостающих ({len(failed_idx)})", "alretry")])
+    rows.append([btn("💿 Найти другой альбом", "album"), btn("🏠 Меню", "back:menu")])
+    await tg_call(
+        bot.send_message, chat_id, "\n".join(lines)[:4000],
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+async def start_album_job(chat_id, user_id, indices, deep=False):
+    task = active_jobs.get(user_id)
+    if task and not task.done():
+        await bot.send_message(chat_id, "⏳ Перенос уже идёт. Остановить его можно командой /stop.")
+        return
+    stop_events[user_id] = asyncio.Event()
+    active_jobs[user_id] = asyncio.create_task(album_job(chat_id, user_id, indices, deep))
+
+
 # ---------- команды ----------
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
@@ -2543,8 +2960,20 @@ async def cmd_find(message: Message):
     if len(parts) > 1:
         await do_single_search(message, parts[1])
     else:
-        single_wait.add(message.from_user.id)
+        want_single(message.from_user.id)
         await message.answer(SINGLE_PROMPT, reply_markup=back_kb("menu"))
+
+
+@dp.message(Command("album"))
+async def cmd_album(message: Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1:
+        clear_waits(message.from_user.id)
+        await do_album_search(message, parts[1])
+    else:
+        clear_waits(message.from_user.id)
+        album_wait.add(message.from_user.id)
+        await message.answer(ALBUM_PROMPT, reply_markup=back_kb("menu"))
 
 
 @dp.message(Command("diag"))
@@ -2583,7 +3012,7 @@ async def on_callback(cb: CallbackQuery):
         await show(INFO_TEXTS.get(key, "—"), back_kb(back))
 
     elif data.startswith("back:"):
-        single_wait.discard(user_id)
+        clear_waits(user_id)
         back = data.split(":")[1]
         session = sessions.get(user_id)
         if back == "card" and session:
@@ -2645,7 +3074,7 @@ async def on_callback(cb: CallbackQuery):
             await show("Сессия устарела. Отправьте ссылку на плейлист заново.", menu_kb())
             return
         session["awaiting_range"] = True
-        single_wait.discard(user_id)
+        clear_waits(user_id)
         await show(
             f"✏️ <b>Свой диапазон</b>\n\n"
             f"В плейлисте {session['total']} треков. Отправьте номера, например:\n"
@@ -2656,17 +3085,101 @@ async def on_callback(cb: CallbackQuery):
         )
 
     elif data == "single":
-        single_wait.add(user_id)
+        want_single(user_id)
         session = sessions.get(user_id)
         if session:
             session["awaiting_range"] = False
         await show(SINGLE_PROMPT, back_kb("menu"))
 
+    elif data == "album":
+        clear_waits(user_id)
+        album_wait.add(user_id)
+        session = sessions.get(user_id)
+        if session:
+            session["awaiting_range"] = False
+        await show(ALBUM_PROMPT, back_kb("menu"))
+
+    elif data == "allist":
+        items = album_results.get(user_id)
+        if items:
+            text, markup = album_list_view(items)
+            await show(text, markup)
+        else:
+            clear_waits(user_id)
+            album_wait.add(user_id)
+            await show(ALBUM_PROMPT, back_kb("menu"))
+
+    elif data.startswith("alsel:"):
+        items = album_results.get(user_id) or []
+        try:
+            item = items[int(data.split(":")[1])]
+        except (ValueError, IndexError):
+            await show("Список устарел. Начните поиск заново.", kb([btn("💿 Найти альбом", "album")]))
+            return
+        await show(f"🔎 Загружаю список треков...\n💿 {html.escape(item['title'])}", None)
+        try:
+            full = await asyncio.to_thread(with_retry, album_load, item)
+        except Exception as e:
+            logging.warning(f"Альбом не загрузился: {e}")
+            full = None
+        if not full or not full["tracks"]:
+            await show(
+                "😕 Не получилось получить список треков этого альбома. Попробуйте другой вариант.",
+                kb([btn("⬅️ К списку", "allist"), btn("🏠 Меню", "back:menu")]),
+            )
+            return
+        album_sel[user_id] = full
+        await show(album_card(full)[:4000], album_card_kb(full))
+
+    elif data == "alart":
+        sel = album_sel.get(user_id)
+        if not sel:
+            await show(ALBUM_PROMPT, back_kb("menu"))
+            return
+        await show(f"🔎 Ищу альбомы исполнителя...\n👤 {html.escape(sel['artist'])}", None)
+        try:
+            items = await asyncio.to_thread(with_retry, artist_albums, sel)
+        except Exception as e:
+            logging.warning(f"Альбомы исполнителя не загрузились: {e}")
+            items = []
+        if not items:
+            await show(
+                "😕 Других альбомов исполнителя не нашлось.",
+                kb([btn("⬅️ К списку", "allist"), btn("🏠 Меню", "back:menu")]),
+            )
+            return
+        album_results[user_id] = items
+        text, markup = album_list_view(items, f"👤 <b>{html.escape(sel['artist'])}</b>\n\n")
+        await show(text, markup)
+
+    elif data == "alrun":
+        sel = album_sel.get(user_id)
+        if not sel:
+            await show(ALBUM_PROMPT, back_kb("menu"))
+            return
+        try:
+            await message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await start_album_job(message.chat.id, user_id, list(range(min(len(sel["tracks"]), ALBUM_MAX_TRACKS))))
+
+    elif data == "alretry":
+        sel = album_sel.get(user_id)
+        failed = (sel or {}).get("failed")
+        if not failed:
+            await show(ALBUM_PROMPT, back_kb("menu"))
+            return
+        try:
+            await message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await start_album_job(message.chat.id, user_id, list(failed), deep=True)
+
     elif data == "raw":
         query = single_query.get(user_id)
         if not query:
             await show(SINGLE_PROMPT, back_kb("menu"))
-            single_wait.add(user_id)
+            want_single(user_id)
             return
         await show_raw(message, user_id, query)
 
@@ -2676,7 +3189,7 @@ async def on_callback(cb: CallbackQuery):
             await show(text, markup)
         else:
             await show(SINGLE_PROMPT, back_kb("menu"))
-            single_wait.add(user_id)
+            want_single(user_id)
 
     elif data.startswith("rw:"):
         try:
@@ -2715,7 +3228,7 @@ async def on_callback(cb: CallbackQuery):
 # ---------- обработка ссылок и текста ----------
 async def handle_link(message: Message, login=None, kind=None, uuid=None):
     user_id = message.from_user.id
-    single_wait.discard(user_id)
+    clear_waits(user_id)
     wait = await message.answer("🔎 Открываю плейлист...")
     try:
         title, tracks, declared = await asyncio.to_thread(
@@ -2771,6 +3284,10 @@ async def on_text(message: Message):
         )
         return
 
+    if user_id in album_wait:
+        await do_album_search(message, text)
+        return
+
     if user_id in single_wait:
         await do_single_search(message, text)
         return
@@ -2789,8 +3306,9 @@ async def on_text(message: Message):
         return
 
     await message.answer(
-        "Отправьте ссылку на плейлист из Яндекс Музыки или найдите один трек 👇",
-        reply_markup=kb([btn("🔍 Найти один трек", "single")], [btn("🏠 Меню", "back:menu")]),
+        "Отправьте ссылку на плейлист из Яндекс Музыки, найдите один трек или целый альбом 👇",
+        reply_markup=kb([btn("🔍 Найти один трек", "single"), btn("💿 Найти альбом", "album")],
+                        [btn("🏠 Меню", "back:menu")]),
     )
 
 
@@ -2802,6 +3320,7 @@ async def setup_bot_profile():
                 BotCommand(command="start", description="Главное меню"),
                 BotCommand(command="help", description="Помощь и как получить ссылку"),
                 BotCommand(command="find", description="Найти один трек"),
+                BotCommand(command="album", description="Найти альбом и перенести его целиком"),
                 BotCommand(command="stop", description="Остановить перенос"),
             ]
         )
