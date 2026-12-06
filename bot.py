@@ -1238,6 +1238,64 @@ def search_candidates(query, artist_words, first_artist_words, title_core_words,
     return strict, relaxed, stats
 
 
+MEM_KILL_MB = 468          # если занято больше, лишний JavaScript-движок принудительно останавливается
+
+
+def _kill_js_children():
+    """Останавливает дочерние процессы deno (если их нет, ничего не делает). Возвращает, сколько остановлено."""
+    killed = 0
+    me = os.getpid()
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat") as f:
+                    stat = f.read()
+                ppid = int(stat.rsplit(")", 1)[1].split()[1])
+                if ppid != me:
+                    continue
+                with open(f"/proc/{name}/cmdline", "rb") as f:
+                    cmd = f.read().split(b"\0")[0]
+                if b"deno" in os.path.basename(cmd):
+                    os.kill(int(name), 9)
+                    killed += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return killed
+
+
+class MemoryGuard:
+    """
+    На время скачивания с JavaScript-движком следит за памятью. Если контейнер вот-вот упрётся в лимит
+    Render (тогда он перезапускается целиком и теряет перенос), движок останавливается, а скачивание
+    этого трека просто считается неудачным. Бот при этом остаётся жив.
+    """
+    def __init__(self):
+        self.stop = threading.Event()
+        self.tripped = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self.stop.wait(0.25):
+            total, _own = mem_numbers()
+            if total is not None and total > MEM_KILL_MB:
+                if _kill_js_children():
+                    self.tripped = True
+                    logging.warning(f"Память {total:.0f} МБ: JavaScript-движок остановлен, чтобы бот не перезапустился")
+                    return
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *a):
+        self.stop.set()
+        return False
+
+
 def download_url(url, _rotated=False):
     """Скачивает конкретную ссылку и возвращает путь к mp3 или None."""
     is_youtube = "youtube.com" in url or "youtu.be" in url
@@ -1278,7 +1336,7 @@ def download_url(url, _rotated=False):
             trim_memory()
             total_mb, _own = mem_numbers()
             if total_mb is not None:
-                heap = int(min(200, 505 - total_mb - 60))
+                heap = int(min(150, 505 - total_mb - 160))
                 if heap < 128:
                     logging.info(f"Мало памяти ({total_mb:.0f} МБ), способ с JavaScript-движком пропущен")
                     HEAVY_SKIPPED = True
@@ -1290,7 +1348,10 @@ def download_url(url, _rotated=False):
         opts["logger"] = YtLogger(False)
         if extractor_args:
             opts["extractor_args"] = extractor_args
+        guard = MemoryGuard() if (is_youtube and extractor_args is None) else None
         try:
+            if guard:
+                guard.__enter__()
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
                 if not info:
@@ -1305,10 +1366,15 @@ def download_url(url, _rotated=False):
             last_error = e
             note_sc_error(e)
             text = str(e)
+            if guard and guard.tripped:
+                HEAVY_SKIPPED = True
             # не тратим попытки на заведомо безнадёжное
             if not is_youtube or "Sign in to confirm" in text or "not a bot" in text:
                 break
             logging.info(f"YouTube, способ «{label}» не сработал: {text[:120]}")
+        finally:
+            if guard:
+                guard.__exit__()
     if last_error is not None:
         text_err = str(last_error)
         if is_youtube and not _rotated and ("Sign in to confirm" in text_err or "not a bot" in text_err):
