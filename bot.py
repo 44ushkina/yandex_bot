@@ -494,13 +494,6 @@ def use_warp(opts, is_youtube):
         WARP_PROXY = None
         WARP_STATUS = "процесс WARP остановился"
         logging.warning("WARP: процесс остановился, YouTube снова идёт напрямую")
-    if is_youtube and not WARP_PROXY and not USER_PROXY and not WARP_DONE.is_set():
-        # сразу после запуска бота WARP ещё готовится: без него YouTube отвечает отказом (429/«вы бот»),
-        # поэтому подождём его (не дольше полутора минут)
-        for _ in range(90):
-            if WARP_DONE.is_set():
-                break
-            time.sleep(1)
     if is_youtube and WARP_PROXY:
         opts["proxy"] = WARP_PROXY
     return opts
@@ -1238,64 +1231,6 @@ def search_candidates(query, artist_words, first_artist_words, title_core_words,
     return strict, relaxed, stats
 
 
-MEM_KILL_MB = 468          # если занято больше, лишний JavaScript-движок принудительно останавливается
-
-
-def _kill_js_children():
-    """Останавливает дочерние процессы deno (если их нет, ничего не делает). Возвращает, сколько остановлено."""
-    killed = 0
-    me = os.getpid()
-    try:
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            try:
-                with open(f"/proc/{name}/stat") as f:
-                    stat = f.read()
-                ppid = int(stat.rsplit(")", 1)[1].split()[1])
-                if ppid != me:
-                    continue
-                with open(f"/proc/{name}/cmdline", "rb") as f:
-                    cmd = f.read().split(b"\0")[0]
-                if b"deno" in os.path.basename(cmd):
-                    os.kill(int(name), 9)
-                    killed += 1
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return killed
-
-
-class MemoryGuard:
-    """
-    На время скачивания с JavaScript-движком следит за памятью. Если контейнер вот-вот упрётся в лимит
-    Render (тогда он перезапускается целиком и теряет перенос), движок останавливается, а скачивание
-    этого трека просто считается неудачным. Бот при этом остаётся жив.
-    """
-    def __init__(self):
-        self.stop = threading.Event()
-        self.tripped = False
-        self.thread = threading.Thread(target=self._run, daemon=True)
-
-    def _run(self):
-        while not self.stop.wait(0.25):
-            total, _own = mem_numbers()
-            if total is not None and total > MEM_KILL_MB:
-                if _kill_js_children():
-                    self.tripped = True
-                    logging.warning(f"Память {total:.0f} МБ: JavaScript-движок остановлен, чтобы бот не перезапустился")
-                    return
-
-    def __enter__(self):
-        self.thread.start()
-        return self
-
-    def __exit__(self, *a):
-        self.stop.set()
-        return False
-
-
 def download_url(url, _rotated=False):
     """Скачивает конкретную ссылку и возвращает путь к mp3 или None."""
     is_youtube = "youtube.com" in url or "youtu.be" in url
@@ -1336,7 +1271,7 @@ def download_url(url, _rotated=False):
             trim_memory()
             total_mb, _own = mem_numbers()
             if total_mb is not None:
-                heap = int(min(150, 505 - total_mb - 160))
+                heap = int(min(200, 505 - total_mb - 60))
                 if heap < 128:
                     logging.info(f"Мало памяти ({total_mb:.0f} МБ), способ с JavaScript-движком пропущен")
                     HEAVY_SKIPPED = True
@@ -1348,10 +1283,7 @@ def download_url(url, _rotated=False):
         opts["logger"] = YtLogger(False)
         if extractor_args:
             opts["extractor_args"] = extractor_args
-        guard = MemoryGuard() if (is_youtube and extractor_args is None) else None
         try:
-            if guard:
-                guard.__enter__()
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
                 if not info:
@@ -1366,15 +1298,10 @@ def download_url(url, _rotated=False):
             last_error = e
             note_sc_error(e)
             text = str(e)
-            if guard and guard.tripped:
-                HEAVY_SKIPPED = True
             # не тратим попытки на заведомо безнадёжное
             if not is_youtube or "Sign in to confirm" in text or "not a bot" in text:
                 break
             logging.info(f"YouTube, способ «{label}» не сработал: {text[:120]}")
-        finally:
-            if guard:
-                guard.__exit__()
     if last_error is not None:
         text_err = str(last_error)
         if is_youtube and not _rotated and ("Sign in to confirm" in text_err or "not a bot" in text_err):
@@ -1704,26 +1631,6 @@ def run_diagnostics(query):
     drm = sum(1 for m in cap3.msgs if "DRM" in m)
     if drm:
         lines.append(f"  ! {drm} рез. закрыты защитой (DRM)")
-
-    # --- Bandcamp: поиск и открытие страницы ---
-    lines.append("")
-    try:
-        bc = bc_api_search(query)
-        lines.append(f"Bandcamp, поиск: результатов {len(bc)} (способ: {BC_LAST_METHOD})")
-        if not bc:
-            for d in BC_DEBUG[:4]:
-                lines.append(f"  ! {_short(d, 140)}")
-        for r in bc[:3]:
-            lines.append(f"  • [{r['type']}] {_short(r['name'], 40)} — {_short(r['band'], 30)}")
-        first = next((r for r in bc if r["type"] in ("a", "t")), None)
-        if first:
-            with yt_dlp.YoutubeDL({"quiet": True, "skip_download": True, "extract_flat": "in_playlist",
-                                   "socket_timeout": 20, "logger": CaptureLogger()}) as ydl:
-                inf = ydl.extract_info(first["url"], download=False)
-            n = len((inf or {}).get("entries") or []) or 1
-            lines.append(f"Bandcamp, страница открылась: треков {n}")
-    except Exception as e:
-        lines.append(f"Bandcamp: ошибка {_short(str(e), 120)}")
     return "\n".join(lines)
 
 
@@ -2723,7 +2630,7 @@ ALBUM_PROMPT = (
     "<code>Исполнитель - Название альбома</code>\n\n"
     "Список альбомов и треков я беру из каталогов Deezer и iTunes, обложка тоже оттуда "
     "(в высоком качестве). Затем каждый трек ищу так же, как в плейлистах: "
-    "SoundCloud, YouTube и Bandcamp, с проверкой длительности по каталогу."
+    "SoundCloud и YouTube, с проверкой длительности по каталогу."
 )
 ALBUM_MAX_TRACKS = 80      # больше треков в одном альбоме не берём
 ALBUM_LIST_LIMIT = 12      # сколько альбомов показываем в списке
@@ -2954,269 +2861,6 @@ def album_card_kb(sel):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ---------- Bandcamp: дополнительный источник для альбомов ----------
-# Bandcamp часто хранит официальные версии треков независимых артистов. Подключён осторожно:
-# любые сбои только отключают источник (на 15 минут после трёх ошибок подряд), а основной поиск
-# по SoundCloud и YouTube работает как раньше. Используется в альбомах: сначала ищется весь альбом
-# на Bandcamp, потом для не найденных треков пробуется поиск отдельного трека.
-BC_FAILS = 0
-BC_FAIL_UNTIL = 0.0
-BC_DIFF = 12          # допустимая разница длительности с каталогом, секунд
-
-
-def bc_available():
-    return time.time() >= BC_FAIL_UNTIL
-
-
-def bc_note(ok):
-    global BC_FAILS, BC_FAIL_UNTIL
-    if ok:
-        BC_FAILS = 0
-        return
-    BC_FAILS += 1
-    if BC_FAILS >= 3:
-        BC_FAILS = 0
-        BC_FAIL_UNTIL = time.time() + 900
-        logging.warning("Bandcamp не отвечает, пропускаю его 15 минут")
-
-
-BC_LAST_METHOD = ""
-BC_DEBUG = []        # что ответил Bandcamp на последний поиск (для /diag)
-BC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-
-
-def _bc_parse_api(data):
-    results = ((data or {}).get("auto") or {}).get("results") or (data or {}).get("results") or []
-    out = []
-    for r in results:
-        link = r.get("item_url_path") or r.get("item_url_root")
-        if not link:
-            continue
-        out.append({
-            "type": r.get("type"), "name": r.get("name") or "",
-            "band": r.get("band_name") or "", "url": link,
-        })
-    return out
-
-
-def _bc_parse_html(page):
-    """Запасной разбор обычной страницы поиска Bandcamp."""
-    out = []
-    for block in re.findall(r'<li class="searchresult.*?</li>', page, re.S):
-        kind = re.search(r'class="itemtype">\s*([A-Za-z]+)', block)
-        href = re.search(r'<div class="itemurl">\s*<a href="([^"]+)"', block) or \
-            re.search(r'<div class="heading">\s*<a href="([^"]+)"', block)
-        name = re.search(r'<div class="heading">\s*<a[^>]*>\s*(.*?)\s*</a>', block, re.S)
-        sub = re.search(r'<div class="subhead">(.*?)</div>', block, re.S)
-        if not (kind and href and name):
-            continue
-        typ = {"ALBUM": "a", "TRACK": "t", "ARTIST": "b"}.get(kind.group(1).upper())
-        if typ is None:
-            continue
-        subtext = html.unescape(re.sub(r"<[^>]+>", " ", sub.group(1) if sub else ""))
-        subtext = re.sub(r"\s+", " ", subtext).strip()
-        band = subtext.rsplit(" by ", 1)[-1] if " by " in subtext else subtext.replace("by ", "", 1)
-        if typ == "b":
-            band = html.unescape(re.sub(r"<[^>]+>", "", name.group(1))).strip()
-        out.append({
-            "type": typ, "name": html.unescape(re.sub(r"<[^>]+>", "", name.group(1))).strip(),
-            "band": band.strip(), "url": html.unescape(href.group(1)).split("?")[0],
-        })
-    return out
-
-
-def bc_api_search(text):
-    """
-    Поиск на Bandcamp: список {'type': a/t/b, 'name', 'band', 'url'}. Пробует три способа по очереди
-    (современный запрос, старый запрос, разбор страницы поиска). Бросает исключение, если не сработал ни один.
-    """
-    global BC_LAST_METHOD
-    errors = []
-    BC_DEBUG.clear()
-    # 1) современный поисковый запрос сайта
-    try:
-        payload = json.dumps({"search_text": text, "search_filter": "", "full_page": False, "fan_id": None}).encode()
-        req = urllib.request.Request(
-            "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic", data=payload,
-            headers={"User-Agent": BC_UA, "Content-Type": "application/json", "Accept": "application/json",
-                     "Origin": "https://bandcamp.com", "Referer": "https://bandcamp.com/"},
-        )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            out = _bc_parse_api(json.loads(resp.read().decode("utf-8")))
-        BC_DEBUG.append("elastic: ответ без результатов")
-        if out:
-            BC_LAST_METHOD = "elastic"
-            return out
-    except Exception as e:
-        errors.append(f"elastic: {str(e)[:80]}")
-        BC_DEBUG.append(f"elastic: {str(e)[:100]}")
-    # 2) старый запрос
-    try:
-        req = urllib.request.Request(
-            "https://bandcamp.com/api/fuzzysearch/1/autocomplete?q=" + urllib.parse.quote(text),
-            headers={"User-Agent": BC_UA, "Accept": "application/json", "Referer": "https://bandcamp.com/"},
-        )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            out = _bc_parse_api(json.loads(resp.read().decode("utf-8")))
-        BC_DEBUG.append("fuzzysearch: ответ без результатов")
-        if out:
-            BC_LAST_METHOD = "fuzzysearch"
-            return out
-    except Exception as e:
-        errors.append(f"fuzzy: {str(e)[:80]}")
-        BC_DEBUG.append(f"fuzzysearch: {str(e)[:100]}")
-    # 3) обычная страница поиска
-    try:
-        req = urllib.request.Request(
-            "https://bandcamp.com/search?q=" + urllib.parse.quote(text),
-            headers={"User-Agent": BC_UA, "Accept": "text/html", "Accept-Language": "en-US,en;q=0.9"},
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            page = resp.read(2_000_000).decode("utf-8", "replace")
-        out = _bc_parse_html(page)
-        t = re.search(r"<title>(.*?)</title>", page, re.S)
-        BC_DEBUG.append(f"html: {len(page)} байт, заголовок «{(t.group(1).strip() if t else '?')[:60]}», "
-                        f"блоков searchresult: {page.count('searchresult')}")
-        BC_LAST_METHOD = "html"
-        return out
-    except Exception as e:
-        errors.append(f"html: {str(e)[:80]}")
-    raise RuntimeError("; ".join(errors))
-
-
-def _bc_search(text):
-    if not bc_available():
-        return []
-    try:
-        res = bc_api_search(text)
-        bc_note(True)
-        return res
-    except Exception as e:
-        bc_note(False)
-        logging.info(f"Bandcamp, поиск «{text[:50]}»: {e}")
-        return []
-
-
-def _core(text):
-    core = re.sub(r"[\(\[].*?[\)\]]", " ", text or "").strip()
-    return core or (text or "")
-
-
-def _same_words(a, b, need=0.8):
-    aw, bw = norm_words(_core(a)), norm_words(_core(b))
-    if not aw or not bw:
-        return False
-    return fuzzy_overlap(aw, bw) >= need and fuzzy_overlap(bw, aw) >= need
-
-
-def _band_ok(band, artists):
-    """Название группы на Bandcamp должно входить в исполнителей трека."""
-    bw = norm_words(band)
-    return bool(bw) and fuzzy_overlap(bw, norm_words(artists)) >= 0.8
-
-
-def probe_duration(path):
-    try:
-        r = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-            capture_output=True, text=True, timeout=20,
-        )
-        return float(r.stdout.strip())
-    except Exception:
-        return None
-
-
-def bc_slug_candidates(artist):
-    base = re.sub(r"[^a-z0-9]+", "", (artist or "").lower())
-    hyph = re.sub(r"[^a-z0-9]+", "-", (artist or "").lower()).strip("-")
-    out = []
-    for c in (base, hyph):
-        if c and c not in out:
-            out.append(c)
-    return out
-
-
-def bandcamp_album_url_guess(artist, album_title):
-    """Если поиск Bandcamp не работает: угадываем страницу артиста (имя.bandcamp.com) и ищем альбом в ней."""
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": "in_playlist",
-            "socket_timeout": 15, "logger": YtLogger(False)}
-    for slug in bc_slug_candidates(artist):
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"https://{slug}.bandcamp.com/music", download=False)
-        except Exception as e:
-            logging.info(f"Bandcamp, страница {slug}.bandcamp.com: {str(e)[:100]}")
-            continue
-        for e in (info or {}).get("entries") or []:
-            if e and e.get("url") and _same_words(e.get("title") or "", album_title):
-                return e["url"]
-    return None
-
-
-def bc_download(url, orig_duration):
-    """Скачивает страницу трека Bandcamp и проверяет длительность по каталогу. Путь или None."""
-    path = download_url(url)
-    if not path:
-        return None
-    dur = probe_duration(path)
-    if orig_duration and dur and abs(dur - orig_duration) > BC_DIFF:
-        logging.info(f"Bandcamp: длительность {dur:.0f} с вместо {orig_duration:.0f} с, пропускаю")
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        return None
-    return path
-
-
-def bandcamp_album_map(sel):
-    """Ищет альбом целиком на Bandcamp. Возвращает {индекс трека в каталоге: ссылка на трек}."""
-    res = _bc_search(f"{sel['artist']} {sel['title']}")
-    album_url = None
-    for r in res:
-        if r["type"] == "a" and _band_ok(r["band"], sel["artist"]) and _same_words(r["name"], sel["title"]):
-            album_url = r["url"]
-            break
-    if not album_url:
-        album_url = bandcamp_album_url_guess(sel["artist"], sel["title"])
-        if album_url:
-            logging.info(f"Bandcamp: альбом найден по адресу артиста: {album_url}")
-    if not album_url:
-        return {}
-    opts = {
-        "quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": "in_playlist",
-        "socket_timeout": 20, "logger": YtLogger(False),
-    }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(album_url, download=False)
-    except Exception as e:
-        bc_note(False)
-        logging.info(f"Bandcamp, альбом не открылся: {str(e)[:150]}")
-        return {}
-    entries = [e for e in ((info or {}).get("entries") or []) if e and (e.get("url") or e.get("webpage_url"))]
-    mapping = {}
-    for idx, t in enumerate(sel["tracks"]):
-        for e in entries:
-            if _same_words(e.get("title") or "", t["title"]):
-                mapping[idx] = e.get("url") or e.get("webpage_url")
-                break
-    logging.info(f"Bandcamp: альбом найден ({album_url}), сопоставлено треков: {len(mapping)} из {len(sel['tracks'])}")
-    return mapping
-
-
-def bandcamp_track_fallback(artists, title, orig_duration):
-    """Запасной поиск отдельного трека на Bandcamp. Путь к mp3 или None."""
-    first = artists.split(",")[0].strip()
-    for r in _bc_search(f"{first} {_core(title)}"):
-        if r["type"] == "t" and _band_ok(r["band"], artists) and _same_words(r["name"], title):
-            path = bc_download(r["url"], orig_duration)
-            if path:
-                logging.info(f"Bandcamp: найден отдельный трек «{r['name']}»")
-                return path
-    return None
-
-
 async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retried=None):
     """Переносит выбранные треки альбома (индексы с нуля). deep=True: глубокий поиск недостающих."""
     sel = album_sel.get(user_id)
@@ -3257,14 +2901,8 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
 
             # обложка альбома: одна на все треки (миниатюра) и красивое фото в начале
             album_cover = await asyncio.to_thread(
-                prepare_cover, sel.get("cover"), re.sub(r"\W", "", f"al{sel['src']}{sel['id']}")[-40:]
+                prepare_cover, sel.get("cover"), f"al{sel['src']}{sel['id']}"
             )
-            bc_map = {}
-            if bc_available():
-                try:
-                    bc_map = await asyncio.wait_for(asyncio.to_thread(bandcamp_album_map, sel), timeout=60)
-                except Exception as e:
-                    logging.info(f"Bandcamp: поиск альбома не удался: {e}")
             if not deep and not resumed and sel.get("cover"):
                 try:
                     await tg_call(
@@ -3303,19 +2941,9 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                         continue
 
                     async def search_work():
-                        # альбом нашёлся на Bandcamp целиком: берём трек оттуда (быстро и без поиска)
-                        if idx in bc_map:
-                            # альбом совпал по исполнителю и названию, длительность у каталогов бывает другой
-                            bp = await asyncio.to_thread(bc_download, bc_map[idx], None)
-                            if bp:
-                                return [(bp, None)], None
                         found, why = await asyncio.to_thread(
                             download_track_public, artists, title, duration, deep
                         )
-                        if not found and bc_available():
-                            bp = await asyncio.to_thread(bandcamp_track_fallback, artists, title, duration)
-                            if bp:
-                                return [(bp, None)], None
                         if not found and deep:
                             found = await asyncio.to_thread(deep_search_track, artists, title, duration)
                             why = None if found else "глубокий поиск тоже ничего не нашёл"
@@ -3374,7 +3002,7 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                 await persist_state()
                 if offset + 1 < count and not stop_event.is_set():
                     await maybe_restart_for_memory()
-                pause = 2 + (6 if (offset + 1) % 6 == 0 else 0)
+                pause = 3 + (10 if (offset + 1) % 5 == 0 else 0)
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=pause)
                 except asyncio.TimeoutError:
