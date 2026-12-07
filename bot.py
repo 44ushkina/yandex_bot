@@ -1319,6 +1319,8 @@ def download_url(url, _rotated=False):
     use_warp(base, is_youtube)
     if "soundcloud.com" in url and sc_via_warp():
         base["proxy"] = WARP_PROXY
+    if "bandcamp.com" in url:
+        bc_proxy(base)
 
     # YouTube: если стандартный способ не сработал (часто 403), пробуем другие «клиенты» YouTube.
     # Ошибки в счётчик блокировки идут только если не вышло ни одним способом.
@@ -1342,7 +1344,7 @@ def download_url(url, _rotated=False):
             trim_memory()
             total_mb, _own = mem_numbers()
             if total_mb is not None:
-                heap = int(min(150, 505 - total_mb - 160))
+                heap = int(min(150, 505 - total_mb - 110))
                 if heap < 128:
                     logging.info(f"Мало памяти ({total_mb:.0f} МБ), способ с JavaScript-движком пропущен")
                     HEAVY_SKIPPED = True
@@ -1434,7 +1436,7 @@ def deep_search_track(artists, title, orig_duration):
         logging.info(f"Глубокий поиск, пробую: '{r['title']}' ({r['uploader']}) {r['src']}")
         path = download_url(r["url"])
         if path:
-            note = f"глубокий поиск ({r['src']}): {r['title']} ({r['uploader']}), {fmt_dur(r['duration'])}"
+            note = f"глубокий поиск: {r['title']} ({r['uploader']}), {fmt_dur(r['duration'])}"
             if r["diff"] is not None:
                 note += f", разница с Яндексом {r['diff']:.0f} с"
             if r["bad"]:
@@ -1587,9 +1589,9 @@ def download_track_public(artists, title, orig_duration=None, allow_relaxed=True
     elif totals["found"] == 0:
         hint = "источники ничего не вернули"
         if yt_is_blocked():
-            hint += " (YouTube недоступен)"
+            hint += " (источник временно недоступен)"
         if sc_paused():
-            hint += " (SoundCloud временно недоступен)"
+            hint += " (источник временно недоступен)"
     else:
         hint = "подходящих вариантов не нашлось"
     return [], hint
@@ -1735,8 +1737,8 @@ def run_diagnostics(query):
             lines.append(f"  • [{r['type']}] {_short(r['name'], 40)} — {_short(r['band'], 30)}")
         first = next((r for r in bc if r["type"] in ("a", "t")), None)
         if first:
-            with yt_dlp.YoutubeDL({"quiet": True, "skip_download": True, "extract_flat": "in_playlist",
-                                   "socket_timeout": 20, "logger": CaptureLogger()}) as ydl:
+            with yt_dlp.YoutubeDL(bc_proxy({"quiet": True, "skip_download": True, "extract_flat": "in_playlist",
+                                            "socket_timeout": 20, "logger": CaptureLogger()})) as ydl:
                 inf = ydl.extract_info(first["url"], download=False)
             n = len((inf or {}).get("entries") or []) or 1
             lines.append(f"Bandcamp, страница открылась: треков {n}")
@@ -1811,8 +1813,7 @@ INFO_TEXTS = {
         "название, исполнитель и длительность. Если такого нет, трек попадёт в список «не найдено».\n\n"
         "🌐 <b>Режим «максимум»</b>: бот дополнительно присылает похожие варианты (другая длительность, "
         "возможный ремикс). Они подписаны ⚠️ и перечислены в итоговом сообщении. "
-        "Переключатель находится в карточке плейлиста.\n\n"
-        "Зарубежные треки бот ищет в первую очередь на YouTube, русские на SoundCloud."
+        "Переключатель находится в карточке плейлиста."
     ),
     "help": (
         "❓ <b>Помощь</b>\n\n"
@@ -1847,9 +1848,9 @@ SINGLE_PROMPT = (
     "🔍 <b>Поиск одного трека</b>\n\n"
     "Отправьте исполнителя и название одним сообщением, например:\n"
     "<code>Исполнитель - Название</code>\n\n"
-    "Сначала я ищу трек в каталогах (Яндекс Музыка, Deezer): оттуда берутся точное название, "
+    "Сначала я ищу трек в каталогах: оттуда берутся точное название, "
     "обложка и длительность, по которой бот проверяет версию файла.\n"
-    "Если трека нет в каталогах, я поищу его напрямую на SoundCloud и YouTube. "
+    "Если трека нет в каталогах, я поищу его напрямую в интернете. "
     "Обложку при этом постараюсь взять из официального каталога."
 )
 
@@ -2160,15 +2161,18 @@ async def resume_job(user_id, job):
             )
             return
         album_sel[user_id] = full
-        await tg_call(
-            bot.send_message, chat_id,
-            "♻️ Бот перезапускался (бесплатный сервер иногда так делает). Продолжаю альбом "
-            f"«{html.escape(item.get('title', ''))}» с трека №{(indices or pending_ids)[0] + 1}. "
-            "Итоговый отчёт будет только по оставшейся части.",
-        )
+        carry = {k: job.get(k) for k in ("ok", "failed", "flagged", "hints1", "count")}
+        status_id = job.get("status_id") if job.get("silent") else None
+        if not job.get("silent"):
+            await tg_call(
+                bot.send_message, chat_id,
+                "♻️ Бот перезапускался (бесплатный сервер иногда так делает). Продолжаю альбом "
+                f"«{html.escape(item.get('title', ''))}» с трека №{(indices or pending_ids)[0] + 1}.",
+            )
         await start_album_job(chat_id, user_id, indices, deep=bool(job.get("deep")),
                               resumed=True, retried=job.get("retried"),
-                              pending=[int(i) for i in (job.get("pending") or [])])
+                              pending=[int(i) for i in (job.get("pending") or [])],
+                              status_id=status_id, carry=carry)
         return
     link = job.get("link") or {}
     nxt = int(job.get("next") or 1)
@@ -2239,6 +2243,8 @@ async def maybe_restart_for_memory():
     if time.time() - last < (90 if HEAVY_SKIPPED else MIN_RESTART_GAP):
         return
     logging.warning(f"Памяти мало ({mem_report()}): перезапускаю бота между треками, перенос продолжится сам")
+    for j in job_state.values():
+        j["silent"] = True      # свой перезапуск: после него лишних сообщений в чат не пишем
     await persist_state(force=True)
     os.environ["BOT_RESTARTED_AT"] = str(time.time())
     try:
@@ -2446,8 +2452,8 @@ async def run_job(chat_id, user_id, start, end, picks=None, kind=None):
         lines.append(f"🔍 Не найдено: {len(failed)}")
         if yt_is_blocked():
             lines.append(
-                "ℹ️ YouTube сейчас не отвечает серверу бота, поэтому часть зарубежных треков "
-                "могла не найтись. Это не связано с вашим плейлистом."
+                "ℹ️ Источники сейчас отвечают плохо, поэтому часть треков могла не найтись. "
+                "Это не связано с вашим плейлистом."
             )
 
     problem_lines = []
@@ -2512,7 +2518,7 @@ def raw_list_view(user_id, note=""):
     results = single_raw.get(user_id) or []
     rows = []
     for i, r in enumerate(results):
-        label = f"{'⚠️ ' if r['bad'] else ''}{r['src']} · {r['title']} · {fmt_dur(r['duration'])}"
+        label = f"{'⚠️ ' if r['bad'] else ''}{r['title']} · {fmt_dur(r['duration'])}"
         rows.append([btn(label[:58], f"rw:{i}")])
     rows.append([btn("🔍 Другой запрос", "single"), btn("🏠 Меню", "back:menu")])
     text = (
@@ -2526,7 +2532,7 @@ def raw_list_view(user_id, note=""):
 async def show_raw(msg, user_id, query, note=""):
     """Прямой поиск на сайтах и показ результатов в сообщении msg."""
     try:
-        await msg.edit_text("🔎 Ищу на SoundCloud и YouTube...")
+        await msg.edit_text("🔎 Ищу...")
     except Exception:
         pass
     try:
@@ -2561,7 +2567,7 @@ async def do_single_search(message, query):
         want_single(user_id)
         return
     single_query[user_id] = query
-    wait = await message.answer("🔎 Ищу в каталогах (Яндекс Музыка, Deezer)...")
+    wait = await message.answer("🔎 Ищу...")
     try:
         results = await asyncio.to_thread(catalog_search, query)
     except Exception as e:
@@ -2655,7 +2661,7 @@ async def single_job(chat_id, user_id, index, relaxed):
                     text += "\nМожно показать похожие варианты: они будут подписаны ⚠️."
                     rows.append([btn("🌐 Показать похожие", f"str:{index}")])
                 if yt_is_blocked():
-                    text += "\n\nℹ️ YouTube сейчас не отвечает серверу бота, поэтому поиск мог быть неполным."
+                    text += "\n\nℹ️ Источники сейчас отвечают плохо, поэтому поиск мог быть неполным."
                 rows.append([btn("🔍 Найти другой", "single"), btn("🏠 Меню", "back:menu")])
                 await safe_edit(
                     chat_id, status.message_id, text, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -2715,9 +2721,9 @@ async def raw_job(chat_id, user_id, index):
             cover_url = cover_url or item.get("thumb")
             cover = await asyncio.to_thread(prepare_cover, cover_url, f"raw{user_id}")
             await send_audio_retry(chat_id, file_path, title, artist, cover, None)
-            note = "обложка из каталога Deezer" if official else "обложка с сайта-источника"
+            note = "обложка из каталога" if official else "обложка из найденного файла"
             await safe_edit(
-                chat_id, status.message_id, f"✅ <b>Готово!</b>\n<i>Источник: {item['src']}, {note}.</i>",
+                chat_id, status.message_id, f"✅ <b>Готово!</b>\n<i>{note[0].upper() + note[1:]}.</i>",
                 kb([btn("🔍 Найти ещё", "single"), btn("🏠 Меню", "back:menu")]),
             )
     except Exception as e:
@@ -2741,9 +2747,8 @@ ALBUM_PROMPT = (
     "Отправьте исполнителя или исполнителя и название альбома, например:\n"
     "<code>Исполнитель</code>\n"
     "<code>Исполнитель - Название альбома</code>\n\n"
-    "Список альбомов и треков я беру из каталогов Deezer и iTunes, обложка тоже оттуда "
-    "(в высоком качестве). Затем каждый трек ищу так же, как в плейлистах: "
-    "SoundCloud, YouTube и Bandcamp, с проверкой длительности по каталогу."
+    "Список альбомов и треков, а также обложку я беру из каталогов (в высоком качестве). "
+    "Затем каждый трек ищу так же, как при поиске одного трека, с проверкой длительности по каталогу."
 )
 ALBUM_MAX_TRACKS = 80      # больше треков в одном альбоме не берём
 ALBUM_LIST_LIMIT = 12      # сколько альбомов показываем в списке
@@ -2929,7 +2934,7 @@ async def do_album_search(message, query):
         await message.answer("Напишите исполнителя или «Исполнитель - Альбом».")
         album_wait.add(user_id)
         return
-    wait = await message.answer("🔎 Ищу альбомы (Deezer, iTunes)...")
+    wait = await message.answer("🔎 Ищу альбомы...")
     try:
         items = await asyncio.to_thread(album_search, query)
     except Exception as e:
@@ -3045,47 +3050,73 @@ def _bc_parse_html(page):
     return out
 
 
+def _bc_fetch(url, data=None, headers=None, proxy=None, timeout=10, limit=2_000_000, ydl=None):
+    """Загрузка страницы Bandcamp: напрямую или через прокси (WARP). Возвращает байты."""
+    headers = headers or {}
+    if proxy:
+        from yt_dlp.networking import Request as YRequest
+        owned = ydl is None
+        if owned:
+            ydl = yt_dlp.YoutubeDL({"quiet": True, "proxy": proxy, "socket_timeout": timeout,
+                                    "logger": YtLogger(False)})
+        try:
+            resp = ydl.urlopen(YRequest(url, data=data, headers=headers))
+            return resp.read(limit)
+        finally:
+            if owned:
+                ydl.close()
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(limit)
+
+
 def bc_api_search(text):
     """
-    Поиск на Bandcamp: список {'type': a/t/b, 'name', 'band', 'url'}. Три способа запускаются
-    одновременно, берётся первый, давший результат (не дольше 12 секунд). Пустой список, если сайт ответил,
-    но ничего не нашёл. Исключение, если не ответил ни один способ.
+    Поиск на Bandcamp: список {'type': a/t/b, 'name', 'band', 'url'}. Три способа и два маршрута (напрямую
+    и через WARP, если он есть) запускаются одновременно, берётся первый, давший результат
+    (не дольше 12 секунд). Пустой список, если сайт ответил, но ничего не нашёл. Исключение, если не ответил ни
+    один способ. Прямые запросы с адреса Render Bandcamp иногда закрывает проверкой «Client Challenge».
     """
     global BC_LAST_METHOD
     BC_DEBUG.clear()
+    routes = [("прямо", None)]
+    if WARP_PROXY and not USER_PROXY:
+        routes.append(("WARP", WARP_PROXY))
+    shared = {}
+    if len(routes) > 1:
+        shared["warp"] = yt_dlp.YoutubeDL({"quiet": True, "proxy": WARP_PROXY, "socket_timeout": 10,
+                                           "logger": YtLogger(False)})
 
-    def m_elastic():
+    def fetch(url, route, data=None, headers=None):
+        raw = _bc_fetch(url, data=data, headers=headers, proxy=route[1], timeout=10,
+                        ydl=shared.get("warp") if route[1] else None)
+        body = raw.decode("utf-8", "replace")
+        if "Client Challenge" in body[:3000] or "Just a moment" in body[:3000]:
+            raise RuntimeError("Bandcamp показал проверку «Client Challenge»")
+        return body
+
+    def m_elastic(route):
         payload = json.dumps({"search_text": text, "search_filter": "", "full_page": False, "fan_id": None}).encode()
-        req = urllib.request.Request(
-            "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic", data=payload,
-            headers={"User-Agent": BC_UA, "Content-Type": "application/json", "Accept": "application/json",
-                     "Origin": "https://bandcamp.com", "Referer": "https://bandcamp.com/"},
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return _bc_parse_api(json.loads(resp.read().decode("utf-8")))
+        body = fetch("https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic", route, payload,
+                     {"User-Agent": BC_UA, "Content-Type": "application/json", "Accept": "application/json",
+                      "Origin": "https://bandcamp.com", "Referer": "https://bandcamp.com/"})
+        return _bc_parse_api(json.loads(body))
 
-    def m_fuzzy():
-        req = urllib.request.Request(
-            "https://bandcamp.com/api/fuzzysearch/1/autocomplete?q=" + urllib.parse.quote(text),
-            headers={"User-Agent": BC_UA, "Accept": "application/json", "Referer": "https://bandcamp.com/"},
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return _bc_parse_api(json.loads(resp.read().decode("utf-8")))
+    def m_fuzzy(route):
+        body = fetch("https://bandcamp.com/api/fuzzysearch/1/autocomplete?q=" + urllib.parse.quote(text), route,
+                     None, {"User-Agent": BC_UA, "Accept": "application/json", "Referer": "https://bandcamp.com/"})
+        return _bc_parse_api(json.loads(body))
 
-    def m_html():
-        req = urllib.request.Request(
-            "https://bandcamp.com/search?q=" + urllib.parse.quote(text),
-            headers={"User-Agent": BC_UA, "Accept": "text/html", "Accept-Language": "en-US,en;q=0.9"},
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            page = resp.read(2_000_000).decode("utf-8", "replace")
-        t = re.search(r"<title>(.*?)</title>", page, re.S)
-        BC_DEBUG.append(f"html: {len(page)} байт, заголовок «{(t.group(1).strip() if t else '?')[:60]}», "
-                        f"блоков searchresult: {page.count('searchresult')}")
-        return _bc_parse_html(page)
+    def m_html(route):
+        body = fetch("https://bandcamp.com/search?q=" + urllib.parse.quote(text), route, None,
+                     {"User-Agent": BC_UA, "Accept": "text/html", "Accept-Language": "en-US,en;q=0.9"})
+        return _bc_parse_html(body)
 
-    ex = ThreadPoolExecutor(max_workers=3)
-    futs = {ex.submit(fn): name for name, fn in (("elastic", m_elastic), ("fuzzysearch", m_fuzzy), ("html", m_html))}
+    ex = ThreadPoolExecutor(max_workers=6)
+    futs = {}
+    for route in routes:
+        for name, fn in (("elastic", m_elastic), ("fuzzysearch", m_fuzzy), ("html", m_html)):
+            futs[ex.submit(fn, route)] = f"{name}/{route[0]}"
     answered = False
     try:
         for fut in as_completed(futs, timeout=12):
@@ -3093,7 +3124,7 @@ def bc_api_search(text):
             try:
                 out = fut.result()
             except Exception as e:
-                BC_DEBUG.append(f"{name}: {str(e)[:100]}")
+                BC_DEBUG.append(f"{name}: {str(e)[:90]}")
                 continue
             answered = True
             if out:
@@ -3104,10 +3135,22 @@ def bc_api_search(text):
         BC_DEBUG.append("таймаут 12 с")
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
+        for y in shared.values():
+            try:
+                y.close()
+            except Exception:
+                pass
     if answered:
         BC_LAST_METHOD = "без результатов"
         return []
     raise RuntimeError("; ".join(BC_DEBUG) or "Bandcamp не ответил")
+
+
+def bc_proxy(opts):
+    """Для yt-dlp: Bandcamp ходит через WARP, если он есть (прямые запросы с Render он часто закрывает)."""
+    if WARP_PROXY and not USER_PROXY:
+        opts["proxy"] = WARP_PROXY
+    return opts
 
 
 def _bc_search_ex(text):
@@ -3171,6 +3214,7 @@ def bandcamp_album_url_guess(artist, album_title):
     """Если поиск Bandcamp не работает: угадываем страницу артиста (имя.bandcamp.com) и ищем альбом в ней."""
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": "in_playlist",
             "socket_timeout": 10, "logger": YtLogger(False)}
+    bc_proxy(opts)
     for slug in bc_slug_candidates(artist):
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -3229,6 +3273,7 @@ def bandcamp_prepare(sel):
         "quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": "in_playlist",
         "socket_timeout": 12, "logger": YtLogger(False),
     }
+    bc_proxy(opts)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(album_url, download=False)
@@ -3295,7 +3340,13 @@ def album_yt_find(artists, title, duration, deep):
     return download_track_public(artists, title, duration, False, sources="yt", max_try=3)
 
 
-async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retried=None, pending=None):
+class _Msg:
+    def __init__(self, message_id):
+        self.message_id = message_id
+
+
+async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retried=None, pending=None,
+                    status_id=None, carry=None):
     """
     Перенос альбома в два этапа, чтобы было быстро и не перегружало память:
     1) для всех треков быстрые источники: Bandcamp и SoundCloud (без YouTube и тяжёлого движка);
@@ -3314,7 +3365,8 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
     if deep:
         pending = pending + [i for i in indices if i not in pending]
         indices = []
-    count = len(indices) + len(pending)
+    carry = carry or {}
+    count = int(carry.get("count") or (len(indices) + len(pending)))
     title_escaped = html.escape(f"{sel['artist']} — {sel['title']}")
     item_min = {k: sel.get(k) for k in ("src", "id", "title", "artist", "artist_id", "year", "date", "cover", "count", "kind")}
     job = {"type": "album", "chat_id": chat_id, "item": item_min, "indices": list(indices),
@@ -3322,7 +3374,9 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
     job_state[user_id] = job
     await persist_state(force=True)
 
-    if WORK_LOCK.locked():
+    if status_id:
+        status = _Msg(status_id)          # после своего перезапуска продолжаем то же сообщение с прогрессом
+    elif WORK_LOCK.locked():
         queue_ids.append(user_id)
         status = await bot.send_message(
             chat_id,
@@ -3332,24 +3386,36 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
         )
     else:
         status = await bot.send_message(chat_id, "🚀 Запускаю перенос альбома...", reply_markup=STOP_KB)
+    job["status_id"] = status.message_id
 
-    state = {"ok": 0}
-    failed, flagged, hints1 = [], [], {}
+    state = {"ok": int(carry.get("ok") or 0)}
+    failed = [(int(i), h) for i, h in (carry.get("failed") or [])]
+    flagged = list(carry.get("flagged") or [])
+    hints1 = {int(k): v for k, v in (carry.get("hints1") or {}).items()}
+
+    def sync_job():
+        job["ok"] = state["ok"]
+        job["failed"] = [[i, h] for i, h in failed]
+        job["flagged"] = list(flagged)
+        job["hints1"] = {str(k): v for k, v in hints1.items()}
+        job["count"] = count
+
     stopped = False
     album_cover = None
 
-    async def run_one(idx, stage_label, pos, total, find_fn):
+    async def run_one(idx, find_fn):
         """Один трек: кэш, поиск в фоне (кнопка «Стоп» срабатывает сразу), отправка.
         Возвращает ('ok'|'fail'|'error'|'stop', подсказка)."""
         t = tracks[idx]
         title, artists, duration = t["title"], t["artists"], t["duration"]
         file_paths = []
         try:
+            done = state["ok"] + len(failed)
             await safe_edit(
                 chat_id, status.message_id,
-                f"⏳ <b>Перенос альбома</b>\n💿 {title_escaped}\n\n"
-                f"{progress_bar(pos, total)} {int(100 * pos / max(total, 1))}%\n"
-                f"{stage_label}: трек <b>{idx + 1}</b> ({pos + 1} из {total})\n\n"
+                f"⏳ <b>{'Глубокий поиск' if deep else 'Перенос альбома'}</b>\n💿 {title_escaped}\n\n"
+                f"{progress_bar(done, count)} {int(100 * done / max(count, 1))}%\n"
+                f"Трек <b>{idx + 1}</b> ({min(done + 1, count)} из {count})\n\n"
                 f"🎵 {html.escape(artists)} — {html.escape(title)}\n\n"
                 f"✅ Загружено: {state['ok']}   🔍 Не найдено: {len(failed)}",
                 reply_markup=STOP_KB,
@@ -3439,7 +3505,7 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                 if stop_event.is_set():
                     stopped = True
                     break
-                result, hint = await run_one(idx, "Bandcamp и SoundCloud", offset, len(indices), find1)
+                result, hint = await run_one(idx, find1)
                 if result == "stop":
                     stopped = True
                     break
@@ -3450,6 +3516,7 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                     failed.append((idx, hint))
                 job["indices"] = indices[offset + 1:]
                 job["pending"] = list(pending)
+                sync_job()
                 await persist_state()
                 if result == "ok":
                     await pause_after_ok(offset)
@@ -3460,12 +3527,11 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
             if not stopped and pending:
                 if not deep and yt_is_blocked():
                     for idx in pending:
-                        failed.append((idx, (hints1.get(idx) or "не найден") + " (YouTube недоступен)"))
+                        failed.append((idx, (hints1.get(idx) or "не найден") + " (источник временно недоступен)"))
                     pending = []
                     job["pending"] = []
                 else:
                     queue2 = list(pending)
-                    label2 = "Поиск на YouTube" if not deep else "Глубокий поиск"
 
                     def find2(artists, title, duration, idx):
                         return album_yt_find(artists, title, duration, deep)
@@ -3474,7 +3540,7 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                         if stop_event.is_set():
                             stopped = True
                             break
-                        result, hint = await run_one(idx, label2, pos, len(queue2), find2)
+                        result, hint = await run_one(idx, find2)
                         if result == "stop":
                             stopped = True
                             break
@@ -3483,12 +3549,14 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                                 # не хватило памяти для скачивания: перезапускаемся и пробуем этот трек ещё раз
                                 job["pending"] = queue2[pos:]
                                 job["retried"] = idx
+                                sync_job()
                                 await maybe_restart_for_memory()
                             failed.append((idx, merge_hint(hints1.get(idx), hint)))
                         elif result == "error":
                             failed.append((idx, hint))
                         pending = [i for i in queue2[pos + 1:]]
                         job["pending"] = list(pending)
+                        sync_job()
                         await persist_state()
                         if result == "ok":
                             await pause_after_ok(pos)
@@ -3517,7 +3585,7 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
     if failed:
         lines.append(f"🔍 Не найдено: {len(failed)}")
         if yt_is_blocked():
-            lines.append("ℹ️ YouTube сейчас не отвечает серверу бота, поэтому часть треков могла не найтись.")
+            lines.append("ℹ️ Источники сейчас отвечают плохо, поэтому часть треков могла не найтись.")
         lines.append("")
         for idx, hint in failed[:20]:
             lines.append(html.escape(f"№{idx + 1}: {tracks[idx]['title']}" + (f" ({hint})" if hint else "")))
@@ -3537,14 +3605,15 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
     )
 
 
-async def start_album_job(chat_id, user_id, indices, deep=False, resumed=False, retried=None, pending=None):
+async def start_album_job(chat_id, user_id, indices, deep=False, resumed=False, retried=None, pending=None,
+                          status_id=None, carry=None):
     task = active_jobs.get(user_id)
     if task and not task.done():
         await bot.send_message(chat_id, "⏳ Перенос уже идёт. Остановить его можно командой /stop.")
         return
     stop_events[user_id] = asyncio.Event()
     active_jobs[user_id] = asyncio.create_task(
-        album_job(chat_id, user_id, indices, deep, resumed, retried, pending)
+        album_job(chat_id, user_id, indices, deep, resumed, retried, pending, status_id, carry)
     )
 
 
