@@ -534,8 +534,14 @@ TRACK_TIME_LIMIT = 120
 # Сколько похожих вариантов присылать сразу в режиме «максимум», если точного совпадения нет
 MAX_VARIANTS = 3
 
-# Качество MP3 в кбит/с (192 это хорошее качество).
+# Качество MP3 в кбит/с (192 это хорошее качество). Используется только когда звук приходится перекодировать.
 AUDIO_BITRATE = "192"
+
+# True: звук не перекодируется, а берётся как есть (m4a или mp3). На бесплатном сервере процессор очень
+# слабый, и перекодирование каждого трека в mp3 отнимало десятки секунд. Без перекодирования быстрее,
+# файл меньше, а качество не хуже оригинала. False: всё всегда превращается в mp3 (как раньше).
+KEEP_ORIGINAL_AUDIO = True
+PLAYABLE_EXTS = (".mp3", ".m4a")
 
 # Размер одной части при переносе частями
 PART_SIZE = 100
@@ -1298,14 +1304,46 @@ class MemoryGuard:
         return False
 
 
+def to_mp3(path):
+    """Перекодирует файл в mp3 (медленный запасной путь). Возвращает путь к mp3 или None."""
+    out = os.path.splitext(path)[0] + ".mp3"
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-vn", "-codec:a", "libmp3lame",
+             "-b:a", f"{AUDIO_BITRATE}k", out],
+            capture_output=True, timeout=300,
+        )
+        if r.returncode == 0 and os.path.exists(out):
+            return out
+    except Exception as e:
+        logging.warning(f"Перекодирование в mp3 не удалось: {e}")
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return None
+
+
 def download_url(url, _rotated=False):
-    """Скачивает конкретную ссылку и возвращает путь к mp3 или None."""
+    """Скачивает конкретную ссылку и возвращает путь к файлу (m4a или mp3) или None."""
     is_youtube = "youtube.com" in url or "youtu.be" in url
+    timing = {}
+    if KEEP_ORIGINAL_AUDIO:
+        audio_format = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
+        pps = [{"key": "FFmpegExtractAudio", "preferredcodec": "best"}]
+    else:
+        audio_format = "bestaudio/best"
+        pps = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": AUDIO_BITRATE}]
+
+    def _hook(d):
+        if d.get("status") == "finished":
+            timing["downloaded"] = time.time()
+
     base = {
-        "format": "bestaudio/best",
-        "postprocessors": [
-            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": AUDIO_BITRATE}
-        ],
+        "format": audio_format,
+        "postprocessors": pps,
+        "progress_hooks": [_hook],
         "outtmpl": os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
@@ -1339,6 +1377,7 @@ def download_url(url, _rotated=False):
             attempts = [attempts[2], attempts[0], attempts[1]]
     last_error = None
     light_failed_here = False
+    t_start = time.time()
     for extractor_args, label in attempts:
         if is_youtube and extractor_args is None:
             trim_memory()
@@ -1364,8 +1403,21 @@ def download_url(url, _rotated=False):
                 info = ydl.extract_info(url, download=True)
                 if not info:
                     continue
-                mp3 = os.path.splitext(ydl.prepare_filename(info))[0] + ".mp3"
-                if os.path.exists(mp3):
+                stem = os.path.splitext(ydl.prepare_filename(info))[0]
+                mp3 = None
+                for ext in (".m4a", ".mp3", ".opus", ".ogg", ".aac", ".webm", ".wav", ".flac", ".mp4"):
+                    if os.path.exists(stem + ext):
+                        mp3 = stem + ext
+                        break
+                if mp3 and not mp3.lower().endswith(PLAYABLE_EXTS):
+                    mp3 = to_mp3(mp3)  # редкий случай (например, opus): Telegram такое музыкой не покажет
+                if mp3 and os.path.exists(mp3):
+                    now = time.time()
+                    got = timing.get("downloaded", now)
+                    logging.info(
+                        f"Скачивание: {got - t_start:.0f} с, обработка звука: {now - got:.0f} с "
+                        f"({os.path.splitext(mp3)[1]}, {label})"
+                    )
                     if is_youtube:
                         yt_success()
                         logging.info(f"YouTube скачан способом: {label}")
@@ -1743,7 +1795,9 @@ def run_diagnostics(query):
             n = len((inf or {}).get("entries") or []) or 1
             lines.append(f"Bandcamp, страница открылась: треков {n}")
     except Exception as e:
-        lines.append(f"Bandcamp: ошибка {_short(str(e), 120)}")
+        lines.append("Bandcamp: не ответил")
+        for d in BC_DEBUG[:6]:
+            lines.append(f"  ! {_short(d, 80)}")
     return "\n".join(lines)
 
 
@@ -3424,6 +3478,7 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
             if await send_cached(chat_id, ckey):
                 state["ok"] += 1
                 return "ok", None
+            t_work = time.time()
             work = asyncio.ensure_future(asyncio.to_thread(find_fn, artists, title, duration, idx))
             stop_wait = asyncio.ensure_future(stop_event.wait())
             await asyncio.wait({work, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
@@ -3439,8 +3494,10 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                 return "stop", None
             stop_wait.cancel()
             files, hint = work.result()
+            t_found = time.time()
             file_paths = [fp for fp, _ in files]
             if not files:
+                logging.info(f"Время трека №{idx + 1}: поиск и скачивание {t_found - t_work:.0f} с, не найден")
                 return "fail", hint
             for fp, note in files:
                 sent_msg = await send_audio_retry(
@@ -3449,6 +3506,10 @@ async def album_job(chat_id, user_id, indices, deep=False, resumed=False, retrie
                 )
                 if len(files) == 1 and not note:
                     remember_file(ckey, sent_msg)
+            logging.info(
+                f"Время трека №{idx + 1}: поиск и скачивание {t_found - t_work:.0f} с, "
+                f"отправка {time.time() - t_found:.0f} с"
+            )
             state["ok"] += 1
             if any(n for _, n in files):
                 flagged.append(f"№{idx + 1}: {title} (прислано вариантов: {len(files)})")
