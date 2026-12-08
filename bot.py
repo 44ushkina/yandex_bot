@@ -3440,6 +3440,108 @@ def merge_hint(h1, h2):
     return h1 or h2
 
 
+# ---------- запасные источники (последняя попытка для треков, которых нет на SoundCloud и YouTube) ----------
+LAST_RESORT = True
+
+
+def _title_variants(title):
+    core = re.sub(r"[\(\[].*?[\)\]]", " ", title or "").strip() or (title or "")
+    out = []
+    for t in (core, plain_text(core)):
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def mixcloud_find(artists, title, duration):
+    """Mixcloud: открытый API поиска. Берём только близкое по длительности и по названию с исполнителем."""
+    first = artists.split(",")[0].strip()
+    a_words, f_words = norm_words(artists), norm_words(first)
+    for t in _title_variants(title):
+        t_words = norm_words(t)
+        q = urllib.parse.quote(f"{first} {t}")
+        try:
+            data = _get_json(f"https://api.mixcloud.com/search/?q={q}&type=cloudcast&limit=8")
+        except Exception as e:
+            logging.info(f"Резервный источник 1: поиск не ответил ({str(e)[:80]})")
+            return None
+        cands = []
+        for r in (data.get("data") or []):
+            dur = r.get("audio_length")
+            if not dur or dur > 600 or not duration or abs(dur - duration) > MAX_DURATION_DIFF:
+                continue
+            entry = {"title": r.get("name") or "", "uploader": (r.get("user") or {}).get("name") or ""}
+            score, tp, bad, ok = score_entry(entry, a_words, f_words, t_words, norm_words(title), artists, first)
+            if tp >= 0.6 and ok and not bad:
+                cands.append((score, r.get("url")))
+        cands.sort(reverse=True)
+        for _score, url in cands[:2]:
+            if url:
+                logging.info(f"Резервный источник 1: пробую {url}")
+                path = download_url(url)
+                if path:
+                    return path
+    return None
+
+
+def catalog_find(artists, title, duration):
+    """Последний запасной вариант: версия из каталога (может отличаться, например быть цензурной)."""
+    first = artists.split(",")[0].strip()
+    f_words = norm_words(first)
+    for t in _title_variants(title):
+        t_words = norm_words(t)
+        try:
+            res = get_yclient().search(f"{first} {t}", type_="track")
+            items = list(getattr(getattr(res, "tracks", None), "results", None) or [])[:5]
+        except Exception as e:
+            logging.info(f"Резервный источник 2: поиск не ответил ({str(e)[:80]})")
+            return None
+        for tr in items:
+            names = " ".join(a.name for a in (tr.artists or []))
+            if fuzzy_overlap(f_words, norm_words(names)) < 0.5:
+                continue
+            if fuzzy_overlap(t_words, norm_words(tr.title or "")) < 0.6:
+                continue
+            dur = (tr.duration_ms / 1000) if tr.duration_ms else None
+            if dur and duration and abs(dur - duration) > 10:
+                continue
+            out = os.path.join(DOWNLOAD_DIR, f"rs_{tr.id}.mp3")
+            try:
+                tr.download(out, codec="mp3", bitrate_in_kbps=192)
+            except Exception as e:
+                logging.info(f"Резервный источник 2: скачать не удалось ({str(e)[:100]})")
+                continue
+            real = probe_duration(out) if os.path.exists(out) else None
+            if not real or (duration and abs(real - duration) > 12):
+                logging.info(f"Резервный источник 2: файл не подходит (длительность {real})")
+                try:
+                    os.remove(out)
+                except Exception:
+                    pass
+                continue
+            logging.info(f"Резервный источник 2: скачан '{tr.title}'")
+            return out
+    return None
+
+
+def last_resort_find(artists, title, duration):
+    """Возвращает ([(путь, пометка)], подсказка). Пометка нужна, потому что версия может отличаться."""
+    if not LAST_RESORT:
+        return [], None
+    for fn, note in (
+        (mixcloud_find, "найдено в запасном источнике, версия может отличаться"),
+        (catalog_find, "найдено в запасном источнике, версия может отличаться (например, цензурная)"),
+    ):
+        try:
+            path = fn(artists, title, duration)
+        except Exception as e:
+            logging.warning(f"Запасной источник {fn.__name__}: {str(e)[:150]}")
+            path = None
+        if path:
+            return [(path, note)], None
+    return [], None
+
+
 def album_fast_find(artists, title, duration, bc_url, bc_present):
     """Этап 1 (быстрый, без YouTube): Bandcamp, затем SoundCloud. Возвращает (файлы, подсказка)."""
     if bc_url:
@@ -3457,14 +3559,23 @@ def album_fast_find(artists, title, duration, bc_url, bc_present):
 
 
 def album_yt_find(artists, title, duration, deep):
-    """Этап 2: YouTube (в глубоком режиме все источники, мягкие проверки и поиск по сайтам)."""
+    """Этап 2: YouTube (в глубоком режиме все источники, мягкие проверки и поиск по сайтам), затем запасные источники."""
     if deep:
         files, hint = download_track_public(artists, title, duration, True, sources="all")
         if not files:
             files = deep_search_track(artists, title, duration)
             hint = None if files else "глубокий поиск тоже ничего не нашёл"
+        if not files:
+            files, _ = last_resort_find(artists, title, duration)
+            if files:
+                hint = None
         return files, hint
-    return download_track_public(artists, title, duration, False, sources="yt", max_try=3)
+    files, hint = download_track_public(artists, title, duration, False, sources="yt", max_try=3)
+    if not files:
+        files2, _ = last_resort_find(artists, title, duration)
+        if files2:
+            return files2, None
+    return files, hint
 
 
 class _Msg:
