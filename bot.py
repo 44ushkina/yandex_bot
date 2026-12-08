@@ -1151,6 +1151,37 @@ def is_mostly_latin(text):
     return sum(1 for c in letters if c.isascii()) / len(letters) > 0.7
 
 
+YT_CONTROL_AT = 0.0
+
+
+def yt_control_check():
+    """Когда поиск YouTube вернул 0 результатов: проверяет обычным запросом, работает ли поиск вообще (пишет в лог)."""
+    global YT_CONTROL_AT
+    if time.time() - YT_CONTROL_AT < 300:
+        return
+    YT_CONTROL_AT = time.time()
+    msgs = []
+
+    class _L:
+        def debug(self, m): pass
+        def info(self, m): pass
+        def warning(self, m): pass
+        def error(self, m): msgs.append(str(m)[:150])
+
+    try:
+        opts = {"quiet": True, "skip_download": True, "extract_flat": True, "socket_timeout": 20, "logger": _L()}
+        use_warp(opts, True)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info("ytsearch2:Bruno Mars Talking to the Moon", download=False)
+        n = len([e for e in ((info or {}).get("entries") or []) if e])
+        if n:
+            logging.info(f"Проверка YouTube: поиск работает ({n} рез.), значит этого трека там просто не нашлось")
+        else:
+            logging.warning(f"Проверка YouTube: поиск НЕ РАБОТАЕТ, 0 результатов. {'; '.join(msgs)[:300]}")
+    except Exception as e:
+        logging.warning(f"Проверка YouTube: ошибка {str(e)[:200]}")
+
+
 def search_candidates(query, artist_words, first_artist_words, title_core_words, title_full_words, orig_duration,
                       artists_text="", first_artist_text=""):
     """
@@ -1188,6 +1219,8 @@ def search_candidates(query, artist_words, first_artist_words, title_core_words,
         entries = [e for e in (info.get("entries") or []) if e]
         stats["found"] = len(entries)
         logging.info(f"   [{query[:40]}] найдено результатов: {len(entries)}")
+        if not entries and query.startswith("ytsearch"):
+            yt_control_check()
         if entries and query.startswith("ytsearch"):
             yt_success()
         if entries and query.startswith("scsearch"):
