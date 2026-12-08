@@ -1500,7 +1500,39 @@ def deep_search_track(artists, title, orig_duration):
     return [(p, f"вариант {i + 1} из {n}: {t}" if n > 1 else t) for i, (p, t) in enumerate(found)]
 
 
+_STYLE_MAP = str.maketrans({
+    "Σ": "E", "Ξ": "E", "Δ": "A", "Λ": "A", "∀": "A", "Ω": "O", "†": "t", "¥": "Y", "Ʊ": "U", "ᴜ": "u",
+    "Η": "H", "Ρ": "P", "Τ": "T", "Ν": "N", "Μ": "M", "Κ": "K", "Β": "B", "Ε": "E", "Α": "A", "Ο": "O",
+    "Ι": "I", "Χ": "X", "Ζ": "Z", "Υ": "Y", "Θ": "O", "ǂ": "t", "‡": "t", "☆": "", "★": "",
+})
+
+
+def plain_text(text):
+    """Стилизованное название («WHΣN †HΣ RΔIN») в обычные буквы, чтобы найти трек, подписанный нормально."""
+    if not text:
+        return text
+    out = text.translate(_STYLE_MAP)
+    out = re.sub(r"\b8(?=[A-Za-z]{2})", "B", out)
+    out = re.sub(r"(?<=[A-Za-z])8(?=[A-Za-z])", "B", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
 def download_track_public(artists, title, orig_duration=None, allow_relaxed=True, sources="all", max_try=8):
+    """Обычный поиск; если не нашлось, а название стилизовано спецсимволами, повторяет с обычными буквами."""
+    files, hint = _download_track_public_core(artists, title, orig_duration, allow_relaxed, sources, max_try)
+    if files:
+        return files, hint
+    p_title, p_artists = plain_text(title), plain_text(artists)
+    if (p_title, p_artists) != (title, artists) and p_title:
+        logging.info(f"Повторный поиск обычными буквами: {p_artists} — {p_title}")
+        files2, hint2 = _download_track_public_core(p_artists, p_title, orig_duration, allow_relaxed, sources, max_try)
+        if files2:
+            return files2, hint2
+    return files, hint
+
+
+def _download_track_public_core(artists, title, orig_duration=None, allow_relaxed=True, sources="all", max_try=8):
     """
     Главная функция: ищет лучший вариант трека и скачивает его.
     Возвращает (список из пар (путь к файлу, предупреждение или None), подсказка почему не найдено).
