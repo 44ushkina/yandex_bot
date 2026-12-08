@@ -1371,10 +1371,12 @@ def download_url(url, _rotated=False):
             ({"youtube": {"player_client": ["android_vr"]}}, "android_vr"),
             ({"youtube": {"player_client": ["ios"]}}, "ios"),
             (None, "стандартный"),
+            ({"youtube": {"player_client": ["android"]}}, "android"),
+            ({"youtube": {"player_client": ["tv"]}}, "tv"),
         ]
         if time.time() < YT_LIGHT_SKIP_UNTIL:
             # лёгкие способы в последнее время не работают: не тратим на них время, сразу стандартный
-            attempts = [attempts[2], attempts[0], attempts[1]]
+            attempts = [attempts[2], attempts[0], attempts[1], attempts[3], attempts[4]]
     last_error = None
     light_failed_here = False
     t_start = time.time()
