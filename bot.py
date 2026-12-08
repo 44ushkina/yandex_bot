@@ -2061,11 +2061,17 @@ def remember_file(key, msg):
 async def send_audio_retry(chat_id, file_path, title, artists, cover, caption):
     """Отправляет трек, при сетевых сбоях повторяет попытку до 3 раз."""
     last_error = None
+    try:
+        dur = await asyncio.to_thread(probe_duration, file_path)
+        dur = int(round(dur)) if dur else None
+    except Exception:
+        dur = None
     for attempt in range(4):
         try:
             msg = await bot.send_audio(
                 chat_id,
                 audio=FSInputFile(file_path),
+                duration=dur,
                 title=title,
                 performer=artists,
                 thumbnail=FSInputFile(cover) if cover and os.path.exists(cover) else None,
